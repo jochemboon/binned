@@ -168,7 +168,7 @@ func (a *HomeApp) Render(c *gfx.Canvas) {
 	c.DrawTextCentered(gfx.Rect{X: px + 168, Y: 32, W: 196, H: 26}, "MICROVM NATIVE ELF", 1, gfx.Hex(0xFBFBFE))
 
 	c.DrawText(px, 70, "Zero HTML. Zero CSS. Zero JavaScript.", 2, gfx.Hex(0xCFCFD8))
-	c.DrawText(px, 96, "Compiled Linux x86_64 ELF running as PID 1 inside an isolated MicroVM,", 1, gfx.Hex(0x8F8F9D))
+	c.DrawText(px, 96, fmt.Sprintf("Compiled %s/%s ELF running as PID %d inside an isolated MicroVM,", runtime.GOOS, runtime.GOARCH, a.rt.PID), 1, gfx.Hex(0x8F8F9D))
 	c.DrawText(px, 112, "writing straight into host-shared ivshmem RAM over PCI BAR2 (resize window freely!).", 1, gfx.Hex(0x8F8F9D))
 
 	// Telemetry Card

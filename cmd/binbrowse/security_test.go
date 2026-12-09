@@ -15,6 +15,7 @@ import (
 
 	"binbrowse/pkg/gfx"
 	"binbrowse/pkg/proto"
+	"binbrowse/pkg/target"
 )
 
 func makeValidELF64Stub(extraBytes int) []byte {
@@ -392,6 +393,18 @@ func TestMED2_ELFValidationAndContentType(t *testing.T) {
 			b := makeValidELF64Stub(64)
 			binary.LittleEndian.PutUint16(b[18:20], 183) // EM_AARCH64
 			_, _ = w.Write(b)
+		case "/freebsd-riscv64":
+			w.Header().Set("Content-Type", "application/x-binbrowse-elf")
+			w.Header().Set("X-BinBrowse-OS", "freebsd")
+			b := makeValidELF64Stub(64)
+			b[7] = 9                                     // ELFOSABI_FREEBSD
+			binary.LittleEndian.PutUint16(b[18:20], 243) // EM_RISCV
+			_, _ = w.Write(b)
+		case "/unknown-arch":
+			w.Header().Set("Content-Type", "application/x-binbrowse-elf")
+			b := makeValidELF64Stub(64)
+			binary.LittleEndian.PutUint16(b[18:20], 999)
+			_, _ = w.Write(b)
 		}
 	}))
 	defer srv.Close()
@@ -403,8 +416,26 @@ func TestMED2_ELFValidationAndContentType(t *testing.T) {
 	if _, _, _, _, _, _, err := bc.FetchELFPath(context.Background(), srv.URL+"/html"); err == nil {
 		t.Fatalf("expected text/html response to be rejected")
 	}
-	if _, _, _, _, _, _, err := bc.FetchELFPath(context.Background(), srv.URL+"/arm64"); err == nil {
-		t.Fatalf("expected non-x86_64 ELF to be rejected")
+	if _, _, _, _, _, _, err := bc.FetchELFPath(context.Background(), srv.URL+"/unknown-arch"); err == nil {
+		t.Fatalf("expected unknown ELF architecture to be rejected")
+	}
+	// When host only allows linux/x86_64, arm64 must be rejected.
+	onlyX86 := map[target.Target]bool{{OS: target.OSLinux, Arch: target.ArchX86_64}: true}
+	if _, _, _, _, _, _, _, err := bc.FetchELFPathForTargets(context.Background(), srv.URL+"/arm64", nil, onlyX86); err == nil {
+		t.Fatalf("expected unconfigured arm64 ELF to be rejected when only linux/x86_64 is allowed")
+	}
+	// When host allows linux/aarch64 and freebsd/riscv64, both must succeed with accurate targets.
+	multiAllow := map[target.Target]bool{
+		{OS: target.OSLinux, Arch: target.ArchAArch64}:   true,
+		{OS: target.OSFreeBSD, Arch: target.ArchRISCV64}: true,
+	}
+	_, _, _, gotArm, _, _, _, err := bc.FetchELFPathForTargets(context.Background(), srv.URL+"/arm64", []target.Preference{{OS: target.OSLinux, Arch: target.ArchAArch64, Q: 1.0}}, multiAllow)
+	if err != nil || gotArm != (target.Target{OS: target.OSLinux, Arch: target.ArchAArch64}) {
+		t.Fatalf("expected linux/aarch64 to be accepted, got %v err=%v", gotArm, err)
+	}
+	_, _, _, gotBSD, _, _, _, err := bc.FetchELFPathForTargets(context.Background(), srv.URL+"/freebsd-riscv64", []target.Preference{{OS: target.OSFreeBSD, Arch: target.ArchRISCV64, Q: 1.0}}, multiAllow)
+	if err != nil || gotBSD != (target.Target{OS: target.OSFreeBSD, Arch: target.ArchRISCV64}) {
+		t.Fatalf("expected freebsd/riscv64 to be accepted, got %v err=%v", gotBSD, err)
 	}
 }
 

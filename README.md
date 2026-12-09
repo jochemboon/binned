@@ -1,8 +1,8 @@
 # Binned (BinBrowse) — MicroVM Binary Browser
 
-A native web browser where websites are **statically linked Linux `x86_64` ELF binaries** delivered over HTTP and executed inside **isolated, ephemeral QEMU/KVM MicroVMs**—with zero HTML, CSS, or JavaScript.
+A native web browser where websites are **statically linked ELF64 binaries** (multi-architecture and multi-OS) delivered over HTTP with target negotiation and executed inside **isolated, ephemeral QEMU MicroVMs**—with zero HTML, CSS, or JavaScript.
 
-Pages can be written in any language that compiles to a static Linux ELF (Go, C, Rust, etc.) and range from 2D productivity apps to hardware-accelerated 3D engines like **DOOM**, **Quake III Arena (ioquake3)**, and **Voidworks**.
+Pages can be written in any language that compiles to a static ELF64 binary (Go, C, Rust, etc.) across **x86_64, aarch64 (arm64), riscv64, ppc64le, and loongarch64** for **Linux, FreeBSD, NetBSD, OpenBSD, or standalone Unikernels**, and range from 2D productivity apps to hardware-accelerated 3D engines like **DOOM**, **Quake III Arena (ioquake3)**, and **Voidworks**.
 
 ---
 
@@ -79,27 +79,47 @@ Implemented across `cmd/binbrowse/security.go`, `cmd/binbrowse/snapshot.go`, and
 - **In-Guest Privilege Drop:** Before `execve` of the fetched ELF, Zygote `chown`s only `/dev/vport0p1` and the `ivshmem` `resource2` sysfs node to `65534:65534` (`nobody`), drops to `uid/gid 65534`, strips all Linux capabilities except `CAP_SYS_RAWIO` (required by the kernel's `pci_mmap_resource` for BAR2 `mmap`), and enables `PR_SET_NO_NEW_PRIVS`.
 - **Integrity & Resource Bounds:** Fetched ELFs are validated and capped at `128 MiB`; the content-addressed disk cache (`~/.cache/binned`) enforces `0700` ownership and a `512 MiB` LRU quota; VM snapshots are verified by SHA-256 before `migrate-incoming`; Unix sockets and `O_EXCL` `ivshmem` files use cryptographic random names and `0600`/`0700` permissions; every IPC frame type has a strict maximum payload size.
 
+### 5. Multi-Architecture & Multi-OS Support
+
+Both the **browser host (`cmd/binbrowse`)** and the **served ELF pages (`cmd/binserve`, `pkg/guest`, `pkg/target`)** support multiple CPU architectures and operating systems:
+
+#### Browser Host Platforms (`cmd/binbrowse` & `cmd/binserve`)
+| Host OS | Host CPU Architectures | Hardware Acceleration | OpenGL 3.3 Core | Host IPC / SHM |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linux** | `x86_64`, `aarch64`, `riscv64`, `ppc64le` | KVM (`/dev/kvm`) + seccomp sandbox | GLX / EGL (`pkg-config: sdl2 gl`) | Unix sockets + `/dev/shm` `mmap` |
+| **macOS** | `aarch64` (Apple Silicon), `x86_64` | Apple HVF (`Hypervisor.framework`) | `-framework OpenGL` (Core 3.3 Forward-Compat) | Unix sockets + private runtime `mmap` |
+| **Windows** | `x86_64`, `aarch64` | WHPX (`WinHvPlatform.dll`) | `opengl32` + dynamic `SDL_GL_GetProcAddress` | Loopback TCP + Win32 `CreateFileMapping` |
+| **FreeBSD / NetBSD / OpenBSD** | `x86_64`, `aarch64`, `riscv64` | NVMM (NetBSD) / TCG | GLX (`pkg-config: sdl2 gl`) | Unix sockets + private runtime `mmap` |
+
+Hardware acceleration (KVM/HVF/WHPX/NVMM) is automatically used when the guest ELF architecture matches the host CPU; cross-architecture ELFs (e.g., running `aarch64` or `riscv64` ELFs on an `x86_64` host, or `x86_64` ELFs on Apple Silicon) automatically use QEMU TCG (`-accel tcg,tb-size=32`).
+
+#### Guest ELF Targets & HTTP Content Negotiation
+- **Supported CPU Architectures:** `x86_64` (`amd64`), `aarch64` (`arm64`), `riscv64`, `ppc64le`, `loongarch64` (validated via ELF64 little-endian `e_machine`).
+- **Supported Guest OSes:** `linux`, `freebsd`, `netbsd`, `openbsd`, and `unikernel` (`none`/`standalone`, booted directly via QEMU `-kernel` with no external Linux kernel).
+- **HTTP Negotiation:** `binbrowse` advertises all executable `(os, arch)` targets in `Accept` (e.g. `application/x-binbrowse-elf; os=linux; arch=aarch64, application/x-binbrowse-elf; os=linux; arch=x86_64; q=0.7`), `X-BinBrowse-Arch`, and `X-BinBrowse-OS`. `binserve` discovers binaries under `dist/apps/<os>/<arch>/<app>.elf`, `dist/apps/<arch>/<app>.elf`, and legacy flat `dist/apps/<app>.elf`, returning `X-BinBrowse-OS`, `X-BinBrowse-Arch`, `X-BinBrowse-Target`, `X-BinBrowse-Available`, and `Vary`, or `406 Not Acceptable` if no compatible target exists.
+- **Boot Paths:** Linux targets with an available Zygote (`x86_64` embedded, or via `BINNED_ZYGOTE_<ARCH>`) use ~55 ms CoW snapshots; other Linux architectures automatically pack the fetched ELF directly as `/init` into an in-memory/cached `newc` CPIO initramfs; `unikernel` ELFs boot directly as `-kernel`; BSD targets boot from configured OS kernels/images (`--kernels freebsd/x86_64=/path/to/image`).
+
 ---
 
 ## How Page Binaries Are Created
 
-`make apps` (`Makefile`) compiles all pages into `dist/apps/*.elf` using three language-specific static pipelines:
+`make apps` (`Makefile`) compiles pages into `dist/apps/*.elf`, and `make apps-multiarch` cross-compiles all pure-Go pages into `dist/apps/<os>/<arch>/*.elf` using three static pipelines:
 
 1. **Go Pages (`home`, `todo`, `3d`, `classic`, `doom`, `paint`, `life`)**
-   - Built with `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w"` for zero-dependency static ELFs.
-   - Implement `guest.App` (`pkg/guest/runtime.go`) and draw with the pure-Go 2D renderer (`pkg/gfx`, including embedded OpenSans TTF and 8×8 bitmap fonts) or the 3D GPU RPC helpers.
+   - Built with `CGO_ENABLED=0 GOOS=<os> GOARCH=<arch> go build -ldflags="-s -w"` across `linux/amd64`, `linux/arm64`, `linux/riscv64`, `linux/ppc64le`, `freebsd/amd64`, `freebsd/arm64`, `netbsd/amd64`, and `openbsd/amd64`.
+   - Implement `guest.App` (`pkg/guest/runtime.go`, with OS-specific platform drivers in `platform_linux.go` and `platform_bsd.go`) and draw with the pure-Go 2D renderer (`pkg/gfx`, including embedded OpenSans TTF and 8×8 bitmap fonts) or the 3D GPU RPC helpers.
    - External assets are embedded into the binary via `//go:embed` (e.g., `doom1.wad` in `apps/doom/main.go`).
 
 2. **C Page (`quake3.elf`)**
-   - Built by `apps/quake3/build.sh` using a static `musl-gcc` toolchain (`-static -s`).
+   - Built by `apps/quake3/build.sh` (supports `TARGET_ARCH=x86_64|aarch64|riscv64` and `MUSL_CC=...`) using a static `musl-gcc` toolchain (`-static -s`).
    - Compiles `ioquake3` (engine, botlib, internal zlib/jpeg, GL1 renderer) with custom Binned platform/input/GL shims (`apps/quake3/binned_*.c`), renaming `main` via `-Dmain=ioq3_main` so `binned_main.c` initializes the MicroVM first.
    - Packages compiled QVM game modules (`cgame.qvm`, `qagame.qvm`, `ui.qvm`) and `autoexec.cfg` into `pak1_binq3.pk3`, then embeds both `pak0.pk3` and `pak1_binq3.pk3` directly into `.rodata` via `.incbin` (`apps/quake3/assets_embed.S`), extracting them into `/tmp` on boot.
 
 3. **Rust Page (`voidworks.elf`)**
-   - Built by `apps/voidworks/build.sh` with Cargo targeting `x86_64-unknown-linux-musl` and `RUSTFLAGS="-C target-feature=+crt-static"` (using `musl-gcc` for C dependencies).
+   - Built by `apps/voidworks/build.sh` (supports `TARGET_ARCH=x86_64|aarch64|riscv64` and `MUSL_CC=...`) with Cargo targeting `<arch>-unknown-linux-musl` and `RUSTFLAGS="-C target-feature=+crt-static"`.
    - Compiled with `--features binned`, which enables a custom `miniquad` Binned graphics/windowing backend streaming OpenGL commands over `ivshmem` and bundles the game server in-process over guest loopback.
 
-The origin server (`cmd/binserve/main.go`) maps routes to `dist/apps/*.elf`, caches only lightweight metadata (SHA-256, size, mtime), and streams binaries over HTTP with `Content-Type: application/x-binbrowse-elf`, strong `ETag` caching, and on-the-fly gzip compression for binaries under `16 MiB`.
+The origin server (`cmd/binserve/main.go`) maps routes to multi-arch/OS variants in `dist/apps/`, exposes `/api/targets`, caches only lightweight metadata (SHA-256, size, mtime, ELF OS/arch), and streams binaries over HTTP with `Content-Type: application/x-binbrowse-elf`, strong `ETag` caching, and on-the-fly gzip compression for binaries under `16 MiB`.
 
 ---
 
@@ -122,9 +142,10 @@ The origin server (`cmd/binserve/main.go`) maps routes to `dist/apps/*.elf`, cac
 ## Quick Start
 
 ### Prerequisites
-- Linux `x86_64` with `qemu-system-x86_64` (KVM via `/dev/kvm` strongly recommended; falls back to TCG)
-- Readable host Linux kernel image (auto-detected from `/boot/vmlinuz*`, or pass `--kernel /path/to/bzImage`)
-- Go 1.26+, SDL2 development libraries (`libsdl2-dev` / `SDL2-devel`), OpenGL headers, and a C compiler for cgo
+- Host OS: Linux, macOS, Windows, or FreeBSD/NetBSD/OpenBSD (`x86_64`, `arm64`, `riscv64`, or `ppc64le`)
+- One or more QEMU system emulators (`qemu-system-x86_64`, `qemu-system-aarch64`, `qemu-system-riscv64`, `qemu-system-ppc64`, `qemu-system-loongarch64`)
+- Guest kernel(s): auto-detected from `/boot/vmlinuz*` or `/boot/Image*` on Linux hosts, or placed in `kernels/<os>/<arch>/` / `~/.cache/binned/kernels/<os>/<arch>/`, or passed via `--kernel` / `--kernels` (not needed for `unikernel` ELFs)
+- Go 1.26+, SDL2 development libraries (`libsdl2-dev` / `SDL2-devel` / `brew install sdl2` / MSYS2 SDL2), OpenGL headers, and a C compiler for cgo (headless builds also work with `CGO_ENABLED=0`)
 - *Optional (only for rebuilding `zygote.elf`, `quake3.elf`, or `voidworks.elf`):* `third_party/toolchain/musl`, `third_party/ioq3`, `third_party/q3demo/pak0.pk3`, and `third_party/voidworks` (excluded from git via `.gitignore`; a prebuilt `pkg/zygote/zygote.elf` is checked in).
 
 ### Build & Run
@@ -133,8 +154,17 @@ The origin server (`cmd/binserve/main.go`) maps routes to `dist/apps/*.elf`, cac
 # Build static ELF page apps, binserve, and the SDL2/OpenGL browser host (dist/binned)
 make all
 
+# Cross-compile all pure-Go ELF pages for multiple guest OSes & CPU architectures
+make apps-multiarch
+
+# Inspect detected host acceleration, QEMU emulators, kernels, and negotiated ELF targets
+./dist/binned --list-targets
+
 # Launch binserve + open the native SDL2 browser window
 ./run.sh
+
+# Launch with explicit cross-arch/OS kernel overrides
+./dist/binned --kernels linux/aarch64=./kernels/linux/aarch64/Image,freebsd/x86_64=./kernels/freebsd/x86_64/disk.img --arch aarch64
 
 # Run automated headless end-to-end MicroVM verification (saves PNGs to dist/shots)
 make test
@@ -147,11 +177,12 @@ go test ./...
 
 ## Project Layout
 
+- `pkg/target/` — Canonical CPU architectures (`x86_64`, `aarch64`, `riscv64`, `ppc64le`, `loongarch64`), guest OSes (`linux`, `freebsd`, `netbsd`, `openbsd`, `unikernel`), ELF64 header/note inspection, and HTTP target negotiation
 - `pkg/proto/` — `ivshmem` memory layout, length-prefixed virtio-serial framing, and IPC message codecs
-- `pkg/cpio/` — Pure-Go uncompressed `newc` CPIO initramfs builder (cold-boot & Zygote initrd)
-- `pkg/zygote/` — Static musl C Zygote PID 1 loader (`src/zygote.c`) and embedded `zygote.elf`
-- `pkg/guest/` — Go MicroVM guest runtime (`App` interface, PCI BAR2 `mmap`, virtio-serial event loop)
+- `pkg/cpio/` — Pure-Go uncompressed `newc` CPIO initramfs builder (direct cold-boot & Zygote initrd)
+- `pkg/zygote/` — Static musl C Zygote PID 1 loader (`src/zygote.c`), embedded `zygote.elf`, and per-arch lookup
+- `pkg/guest/` — Cross-OS Go MicroVM guest runtime (`App` interface, PCI BAR2 `mmap`, virtio-serial event loop, Linux & BSD platform drivers)
 - `pkg/gfx/` — Pure-Go RGBA32 2D canvas, anti-aliased vector shapes, bitmap font, and embedded TTF renderer
-- `cmd/binserve/` — Origin HTTP server delivering ELF apps (`application/x-binbrowse-elf`) and `/api/time`
-- `cmd/binbrowse/` — Browser host: QEMU/KVM VM lifecycle (`vm.go`), CoW snapshot manager (`snapshot.go`), security controls (`security.go`), browser chrome (`chrome.go`), SDL2 UI (`ui_sdl.go`), and OpenGL 3.3 compositor (`gl_compositor.c`)
+- `cmd/binserve/` — Multi-arch/OS origin HTTP server delivering negotiated ELF apps (`application/x-binbrowse-elf`), `/api/targets`, and `/api/time`
+- `cmd/binbrowse/` — Cross-OS browser host: target runtime discovery (`target_runtime.go`), OS platform backends (`host_*.go`), QEMU MicroVM lifecycle (`vm.go`), per-target CoW snapshot pool (`snapshot.go`), security controls (`security.go`), browser chrome (`chrome.go`), SDL2 UI (`ui_sdl.go`), and cross-platform OpenGL 3.3 Core compositor (`gl_compositor.c`)
 - `apps/` — Compiled ELF web apps (`home`, `todo`, `paint`, `life`, `3d`, `classic`, `doom`, `quake3`, `voidworks`)

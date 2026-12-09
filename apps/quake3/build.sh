@@ -2,10 +2,27 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+TARGET_ARCH="${TARGET_ARCH:-x86_64}"
+case "$TARGET_ARCH" in
+    amd64|x86_64)  TARGET_ARCH="x86_64" ;;
+    arm64|aarch64) TARGET_ARCH="aarch64" ;;
+    riscv64)       TARGET_ARCH="riscv64" ;;
+    ppc64le)       TARGET_ARCH="ppc64le" ;;
+    *)
+        echo "ERROR: unsupported TARGET_ARCH=$TARGET_ARCH" >&2
+        exit 1
+        ;;
+esac
 IOQ3="$ROOT/third_party/ioq3"
-MUSL_CC="$ROOT/third_party/toolchain/musl/bin/musl-gcc"
-OBJ_DIR="$IOQ3/build-binned"
-OUT_ELF="$ROOT/dist/apps/quake3.elf"
+MUSL_CC="${MUSL_CC:-$ROOT/third_party/toolchain/musl/bin/musl-gcc}"
+OBJ_DIR="$IOQ3/build-binned-$TARGET_ARCH"
+if [ -n "${OUT_ELF:-}" ]; then
+    OUT_ELF="$OUT_ELF"
+elif [ "$TARGET_ARCH" = "x86_64" ]; then
+    OUT_ELF="$ROOT/dist/apps/quake3.elf"
+else
+    OUT_ELF="$ROOT/dist/apps/linux/$TARGET_ARCH/quake3.elf"
+fi
 PAK1="$ROOT/apps/quake3/pak1_binq3.pk3"
 PAK0="$ROOT/third_party/q3demo/pak0.pk3"
 
@@ -59,7 +76,7 @@ CFLAGS=(
     -DBOTLIB -DSTANDALONE -DNO_GZIP -DUSE_INTERNAL_JPEG
     -DPRODUCT_VERSION=\"1.36-binned\"
     -DPRODUCT_DATE=\"Dec\ 08\ 2026\"
-    -DARCH_STRING=\"x86_64\"
+    -DARCH_STRING=\"$TARGET_ARCH\"
     -I"$ROOT/apps/quake3/shims"
     -I"$ROOT/apps/quake3"
     -I"$IOQ3/code/thirdparty/zlib-1.3.1"
@@ -96,7 +113,6 @@ SOURCES=(
     "$IOQ3/code/qcommon/ioapi.c"
     "$IOQ3/code/qcommon/vm.c"
     "$IOQ3/code/qcommon/vm_interpreted.c"
-    "$IOQ3/code/qcommon/vm_x86.c"
 
     # server
     "$IOQ3/code/server/sv_bot.c"
@@ -204,6 +220,10 @@ SOURCES=(
     "$ROOT/apps/quake3/binned_input.c"
     "$ROOT/apps/quake3/binned_glimp.c"
 )
+
+if [ "$TARGET_ARCH" = "x86_64" ]; then
+    SOURCES+=("$IOQ3/code/qcommon/vm_x86.c")
+fi
 
 # Add internal zlib + jpeg sources
 for f in "$IOQ3/code/thirdparty/zlib-1.3.1/"*.c "$IOQ3/code/thirdparty/jpeg-9f/"j*.c; do

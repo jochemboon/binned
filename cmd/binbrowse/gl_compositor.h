@@ -1,7 +1,16 @@
 #ifndef BINBROWSE_GL_COMPOSITOR_H
 #define BINBROWSE_GL_COMPOSITOR_H
 
-#include <SDL2/SDL.h>
+#if defined(__has_include)
+#  if __has_include(<SDL2/SDL.h>)
+#    include <SDL2/SDL.h>
+#  else
+#    include <SDL.h>
+#  endif
+#else
+#  include <SDL2/SDL.h>
+#endif
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct GLCompositor GLCompositor;

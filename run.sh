@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ ! -x dist/binserve || ! -x dist/binned || ! -f dist/apps/home.elf ]]; then
+if [[ ! -x dist/binserve || ! -x dist/binned ]] || { [[ ! -f dist/apps/home.elf ]] && ! find dist/apps -maxdepth 3 -name 'home.elf' -print -quit 2>/dev/null | grep -q .; }; then
   echo "[run.sh] Building binaries..."
   make all
 fi

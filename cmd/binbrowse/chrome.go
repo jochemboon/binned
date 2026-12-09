@@ -466,13 +466,25 @@ func RenderDevTools(c *gfx.Canvas, st VMStats, hostFPS float64, gpuName string, 
 		gpuLine = fmt.Sprintf("%s (%d meshes, %d tris)", gpuName, st.GPUMeshes, st.GPUTriangles)
 	}
 
+	targetStr := st.GuestOS
+	if st.GuestArch != "" {
+		if targetStr != "" {
+			targetStr += "/" + st.GuestArch
+		} else {
+			targetStr = st.GuestArch
+		}
+	}
+	if targetStr == "" {
+		targetStr = "linux/x86_64"
+	}
+
 	rows := [][2]string{
 		{"State", stateText},
 		{"Framerate", fmt.Sprintf("Browser %.1f FPS  |  Guest VM %.1f FPS  (Frames: %d)", hostFPS, st.GuestFPS, st.FrameSeq)},
 		{"GPU Backend", gpuLine},
-		{"Hypervisor", fmt.Sprintf("QEMU %s  |  PID %d  |  %s", st.Accel, st.GuestPID, st.GuestKernel)},
+		{"Hypervisor", fmt.Sprintf("QEMU %s [%s]  |  PID %d  |  %s", st.Accel, targetStr, st.GuestPID, st.GuestKernel)},
 		{"Timings", fmt.Sprintf("Fetch %dms  |  Pack %dms  |  Boot %dms  |  Paint %dms", st.FetchMs, st.PackMs, st.BootMs, st.FirstPaintMs)},
-		{"ELF Binary", fmt.Sprintf("%d KB  |  Cache: %s  |  SHA: %s", st.BinaryBytes/1024, cacheTag, shaShort)},
+		{"ELF Binary", fmt.Sprintf("%d KB (%s)  |  Cache: %s  |  SHA: %s", st.BinaryBytes/1024, targetStr, cacheTag, shaShort)},
 		{"Display / IPC", fmt.Sprintf("OpenGL 3.3 + ivshmem BAR2 (64M, 3x)  |  Fetches: %d", st.FetchCount)},
 		{"Isolation", fmt.Sprintf("0 NICs (-nic none)  |  %dM RAM/tab  |  %d Active MicroVM(s)", vmRAMMB, tabCount)},
 	}

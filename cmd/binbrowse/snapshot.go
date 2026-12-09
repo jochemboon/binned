@@ -15,11 +15,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"binbrowse/pkg/proto"
-	"binbrowse/pkg/zygote"
+	"binbrowse/pkg/target"
 )
 
 const (
@@ -32,13 +31,49 @@ type snapshotManifest struct {
 	StateSHA256 string `json:"state_sha256"`
 }
 
+// SnapshotPool manages per-target Copy-on-Write SnapshotManagers across supported architectures.
+type SnapshotPool struct {
+	rtCfg *RuntimeConfig
+	cache *BinaryCache
+
+	mu   sync.Mutex
+	mgrs map[target.Target]*SnapshotManager
+}
+
+func NewSnapshotPool(rtCfg *RuntimeConfig, cache *BinaryCache) *SnapshotPool {
+	return &SnapshotPool{
+		rtCfg: rtCfg,
+		cache: cache,
+		mgrs:  make(map[target.Target]*SnapshotManager),
+	}
+}
+
+// ForTarget returns the SnapshotManager for t if t supports Zygote CoW snapshotting
+// (Linux guest with an available matching-arch Zygote ELF). Returns nil otherwise.
+func (sp *SnapshotPool) ForTarget(t target.Target) *SnapshotManager {
+	if sp == nil || sp.rtCfg == nil {
+		return nil
+	}
+	env, ok := sp.rtCfg.TargetEnvFor(t)
+	if !ok || env.Target.OS != target.OSLinux || env.KernelPath == "" || len(env.ZygoteELF) == 0 {
+		return nil
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if mgr, exists := sp.mgrs[t]; exists {
+		return mgr
+	}
+	mgr := NewSnapshotManagerForTarget(env, sp.cache)
+	sp.mgrs[t] = mgr
+	return mgr
+}
+
 // SnapshotManager creates a single reusable QEMU Copy-on-Write MicroVM snapshot on disk
 // (350 KB vmstate + sparse CoW RAM file) so every new tab/navigation restores a brand-new,
 // isolated MicroVM in ~55ms with ZERO idle standby QEMU processes and shared CoW kernel pages.
 type SnapshotManager struct {
-	kernelPath   string
+	env          *TargetEnv
 	cache        *BinaryCache
-	accel        string
 	ramPath      string
 	statePath    string
 	manifestPath string
@@ -47,38 +82,29 @@ type SnapshotManager struct {
 	failed        bool
 	ramVerified   bool
 	ramIno        uint64
+	ramHasIno     bool
 	ramMtimeNano  int64
 	wantStateHash string
 }
 
+// NewSnapshotManager constructs a SnapshotManager for the host/default Linux kernel (legacy helper).
 func NewSnapshotManager(kernelPath string, cache *BinaryCache) *SnapshotManager {
-	accel := "tcg"
-	if HasKVM() {
-		accel = "kvm"
-	}
+	rtCfg := NewSingleTargetRuntime(kernelPath, target.Target{OS: target.OSLinux, Arch: target.HostArch()})
+	return NewSnapshotManagerForTarget(rtCfg.PreferredTarget(), cache)
+}
+
+func NewSnapshotManagerForTarget(env *TargetEnv, cache *BinaryCache) *SnapshotManager {
 	h := sha256.New()
-	h.Write([]byte(kernelPath + "|" + accel + "|384M|v2-hardened|"))
-	h.Write(zygote.ELF)
+	h.Write([]byte(env.Target.String() + "|" + env.KernelPath + "|" + env.AccelFlag + "|384M|v3-multiarch|"))
+	h.Write(env.ZygoteELF)
 	key := hex.EncodeToString(h.Sum(nil))[:16]
 	return &SnapshotManager{
-		kernelPath:   kernelPath,
+		env:          env,
 		cache:        cache,
-		accel:        accel,
 		ramPath:      filepath.Join(cache.dir, "snap-"+key+".ram"),
 		statePath:    filepath.Join(cache.dir, "snap-"+key+".vmstate"),
 		manifestPath: filepath.Join(cache.dir, "snap-"+key+".sha256.json"),
 	}
-}
-
-func checkPrivateFile(fi os.FileInfo) bool {
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return false
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != os.Getuid() {
-		return false
-	}
-	return fi.Mode().Perm()&0o077 == 0
 }
 
 func (sm *SnapshotManager) verifySnapshotLocked() bool {
@@ -88,7 +114,7 @@ func (sm *SnapshotManager) verifySnapshotLocked() bool {
 	if e1 != nil || e2 != nil || e3 != nil {
 		return false
 	}
-	if !checkPrivateFile(fi1) || !checkPrivateFile(fi2) || !checkPrivateFile(fi3) {
+	if !checkPrivateFileOwnership(fi1) || !checkPrivateFileOwnership(fi2) || !checkPrivateFileOwnership(fi3) {
 		return false
 	}
 	if fi1.Size() != vmRAMBytes || fi2.Size() <= 1024 {
@@ -109,14 +135,13 @@ func (sm *SnapshotManager) verifySnapshotLocked() bool {
 	if _, err := verifyFileSHA256(sm.statePath, mf.StateSHA256); err != nil {
 		return false
 	}
-	st1, _ := fi1.Sys().(*syscall.Stat_t)
-	if !sm.ramVerified || st1 == nil || st1.Ino != sm.ramIno || fi1.ModTime().UnixNano() != sm.ramMtimeNano {
+	ino, hasIno := fileInode(fi1)
+	if !sm.ramVerified || !hasIno || !sm.ramHasIno || ino != sm.ramIno || fi1.ModTime().UnixNano() != sm.ramMtimeNano {
 		if _, err := verifyFileSHA256(sm.ramPath, mf.RAMSHA256); err != nil {
 			return false
 		}
-		if st1 != nil {
-			sm.ramIno = st1.Ino
-		}
+		sm.ramIno = ino
+		sm.ramHasIno = hasIno
 		sm.ramMtimeNano = fi1.ModTime().UnixNano()
 		sm.ramVerified = true
 	}
@@ -124,40 +149,21 @@ func (sm *SnapshotManager) verifySnapshotLocked() bool {
 	return true
 }
 
-func (sm *SnapshotManager) baseQEMUArgs(initrdPath, ramMemPath string, ramShare bool) []string {
-	shareStr := "off"
-	if ramShare {
-		shareStr = "on"
-	}
-	args := []string{
-		"-M", "pc,usb=off,vmport=off,smbus=off,sata=off,hpet=off,i8042=off,graphics=off,fd-bootchk=off,memory-backend=ram",
-		"-m", fmt.Sprintf("%dM", vmRAMMB),
-		"-smp", "2",
-		"-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
-		"-no-user-config",
-		"-nographic",
-		"-nodefaults",
-		"-no-reboot",
-		"-nic", "none",
-		"-object", fmt.Sprintf("memory-backend-file,id=ram,mem-path=%s,size=%d,share=%s", ramMemPath, vmRAMBytes, shareStr),
-		"-kernel", sm.kernelPath,
+func (sm *SnapshotManager) baseQEMUArgs(initrdPath, ramMemPath string, ramShare bool) ([]string, string) {
+	args, hotplugBus := buildQEMUMachineArgs(sm.env, ramMemPath, ramShare, true)
+	args = append(args,
+		"-kernel", sm.env.KernelPath,
 		"-initrd", initrdPath,
-		"-append", "quiet loglevel=0 panic=-1 rdinit=/init i8042.nokbd i8042.noaux 8250.nr_uarts=0 no_timer_check tsc=reliable noreplace-smp",
-		"-device", "virtio-serial-pci",
-		"-object", "rng-random,id=rng0,filename=/dev/urandom",
-		"-device", "virtio-rng-pci,rng=rng0",
-	}
-	if sm.accel == "kvm" {
-		args = append(args, "-accel", "kvm", "-cpu", "max,migratable=on")
-	} else {
-		// Cap TCG JIT translation buffer to 32 MB (default can allocate 256+ MB per VM!).
-		args = append(args, "-accel", "tcg,tb-size=32")
-	}
-	return args
+		"-append", linuxKernelCmdline(sm.env.Target.Arch),
+	)
+	return args, hotplugBus
 }
 
 // EnsureSnapshot ensures the reusable CoW Zygote snapshot exists on disk and passes integrity verification.
 func (sm *SnapshotManager) EnsureSnapshot(ctx context.Context) error {
+	if sm == nil || sm.env == nil || len(sm.env.ZygoteELF) == 0 {
+		return errors.New("zygote snapshot unavailable for this target")
+	}
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if sm.verifySnapshotLocked() {
@@ -168,7 +174,7 @@ func (sm *SnapshotManager) EnsureSnapshot(ctx context.Context) error {
 	}
 
 	t0 := time.Now()
-	initrdPath, err := sm.cache.ZygoteInitrdPath()
+	initrdPath, err := sm.cache.ZygoteInitrdPathFor(sm.env.Target.Arch, sm.env.ZygoteELF)
 	if err != nil {
 		return err
 	}
@@ -179,37 +185,43 @@ func (sm *SnapshotManager) EnsureSnapshot(ctx context.Context) error {
 	}
 	tmpRam := fmt.Sprintf("%s.tmp-%s", sm.ramPath, rnd)
 	tmpState := fmt.Sprintf("%s.tmp-%s", sm.statePath, rnd)
-	ln, ctlSock, err := listenPrivateUnix("snap-ctl")
+	ln, ctlChardev, ctlCleanup, err := listenControlEndpoint("snap-ctl")
 	if err != nil {
 		return err
 	}
-	qmpSock, err := allocatePrivateSocketPath("snap-qmp")
+	qmpArg, qmpNet, qmpAddr, qmpCleanup, err := allocateQMPEndpoint("snap-qmp")
 	if err != nil {
-		ln.Close()
-		_ = os.Remove(ctlSock)
+		_ = ln.Close()
+		if ctlCleanup != "" {
+			_ = os.Remove(ctlCleanup)
+		}
 		return err
 	}
 	defer func() {
-		ln.Close()
-		_ = os.Remove(ctlSock)
-		_ = os.Remove(qmpSock)
+		_ = ln.Close()
+		if ctlCleanup != "" {
+			_ = os.Remove(ctlCleanup)
+		}
+		if qmpCleanup != "" {
+			_ = os.Remove(qmpCleanup)
+		}
 		_ = os.Remove(tmpRam)
 		_ = os.Remove(tmpState)
 	}()
 
-	args := sm.baseQEMUArgs(initrdPath, tmpRam, true)
+	args, _ := sm.baseQEMUArgs(initrdPath, tmpRam, true)
 	args = append(args,
-		"-chardev", fmt.Sprintf("socket,id=ctl,path=%s,server=off", ctlSock),
+		"-chardev", ctlChardev,
 		"-device", "virtserialport,chardev=ctl,name=vmbrowser.ctl",
-		"-qmp", fmt.Sprintf("unix:%s,server=on,wait=off", qmpSock),
+		"-qmp", qmpArg,
 	)
 
-	cmd := exec.CommandContext(ctx, "qemu-system-x86_64", args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd := exec.CommandContext(ctx, sm.env.QEMUBinary, args...)
+	setChildPdeathsig(cmd)
 	stderrBuf := newCappedSafeBuffer(maxStderrCapBytes)
 	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start template qemu: %w (%s)", err, stderrBuf.String())
+		return fmt.Errorf("start template qemu (%s): %w (%s)", sm.env.QEMUBinary, err, stderrBuf.String())
 	}
 	defer func() {
 		if cmd.Process != nil {
@@ -233,7 +245,7 @@ func (sm *SnapshotManager) EnsureSnapshot(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-time.After(25 * time.Second):
-		return fmt.Errorf("template VM timed out connecting: %s", stderrBuf.String())
+		return fmt.Errorf("template VM (%s) timed out connecting: %s", sm.env.Target, stderrBuf.String())
 	}
 	defer conn.Close()
 
@@ -245,7 +257,7 @@ func (sm *SnapshotManager) EnsureSnapshot(ctx context.Context) error {
 	// Let zygote enter blocking read() cleanly before pausing vCPUs.
 	time.Sleep(40 * time.Millisecond)
 
-	qmp, err := dialQMP(ctx, qmpSock, 5*time.Second)
+	qmp, err := dialQMP(ctx, qmpNet, qmpAddr, 5*time.Second)
 	if err != nil {
 		return fmt.Errorf("dial template qmp: %w", err)
 	}
@@ -296,14 +308,14 @@ func (sm *SnapshotManager) EnsureSnapshot(ctx context.Context) error {
 		return err
 	}
 	if fi, err := os.Lstat(sm.ramPath); err == nil {
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-			sm.ramIno = st.Ino
-		}
+		ino, hasIno := fileInode(fi)
+		sm.ramIno = ino
+		sm.ramHasIno = hasIno
 		sm.ramMtimeNano = fi.ModTime().UnixNano()
 		sm.ramVerified = true
 	}
 	sm.wantStateHash = stateHash
-	log.Printf("[snapshot] created reusable CoW MicroVM snapshot in %dms (%s)", time.Since(t0).Milliseconds(), filepath.Base(sm.statePath))
+	log.Printf("[snapshot] created reusable CoW MicroVM snapshot (%s/%s) in %dms (%s)", sm.env.Target, sm.env.AccelLabel, time.Since(t0).Milliseconds(), filepath.Base(sm.statePath))
 	return nil
 }
 
@@ -313,7 +325,7 @@ func (sm *SnapshotManager) RestoreVM(ctx context.Context, width, height int) (*T
 	if err := sm.EnsureSnapshot(ctx); err != nil {
 		return nil, err
 	}
-	initrdPath, err := sm.cache.ZygoteInitrdPath()
+	initrdPath, err := sm.cache.ZygoteInitrdPathFor(sm.env.Target.Arch, sm.env.ZygoteELF)
 	if err != nil {
 		return nil, err
 	}
@@ -324,41 +336,40 @@ func (sm *SnapshotManager) RestoreVM(ctx context.Context, width, height int) (*T
 		return nil, err
 	}
 
-	ln, sockPath, err := listenPrivateUnix("ctl")
+	ln, ctlChardev, ctlCleanup, err := listenControlEndpoint("ctl")
 	if err != nil {
-		_ = syscall.Munmap(shm)
+		_ = hostMunmapSHM(shm)
 		shmFile.Close()
 		_ = os.Remove(shmPath)
-		return nil, fmt.Errorf("listen unix socket: %w", err)
+		return nil, fmt.Errorf("listen control endpoint: %w", err)
 	}
-	qmpPath, err := allocatePrivateSocketPath("qmp")
+	qmpArg, qmpNet, qmpAddr, qmpCleanup, err := allocateQMPEndpoint("qmp")
 	if err != nil {
-		ln.Close()
-		_ = os.Remove(sockPath)
-		_ = syscall.Munmap(shm)
+		_ = ln.Close()
+		if ctlCleanup != "" {
+			_ = os.Remove(ctlCleanup)
+		}
+		_ = hostMunmapSHM(shm)
 		shmFile.Close()
 		_ = os.Remove(shmPath)
 		return nil, err
 	}
-	defer os.Remove(qmpPath)
+	if qmpCleanup != "" {
+		defer os.Remove(qmpCleanup)
+	}
 
-	args := sm.baseQEMUArgs(initrdPath, sm.ramPath, false) // share=off => MAP_PRIVATE Copy-on-Write!
+	args, hotplugBus := sm.baseQEMUArgs(initrdPath, sm.ramPath, false) // share=off => MAP_PRIVATE Copy-on-Write!
 	args = append(args,
-		"-chardev", fmt.Sprintf("socket,id=ctl,path=%s,server=off", sockPath),
+		"-chardev", ctlChardev,
 		"-device", "virtserialport,chardev=ctl,name=vmbrowser.ctl",
 		"-incoming", "defer",
-		"-qmp", fmt.Sprintf("unix:%s,server=on,wait=off", qmpPath),
+		"-qmp", qmpArg,
 	)
 
-	cmd := exec.Command("qemu-system-x86_64", args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd := exec.Command(sm.env.QEMUBinary, args...)
+	setChildPdeathsig(cmd)
 	stderrBuf := newCappedSafeBuffer(maxStderrCapBytes)
 	cmd.Stderr = stderrBuf
-
-	accelLabel := "TCG"
-	if sm.accel == "kvm" {
-		accelLabel = "KVM"
-	}
 
 	vmCtx, vmCancel := context.WithCancel(context.Background())
 	vm := &TabVM{
@@ -367,7 +378,7 @@ func (sm *SnapshotManager) RestoreVM(ctx context.Context, width, height int) (*T
 		shm:           shm,
 		shmFile:       shmFile,
 		shmPath:       shmPath,
-		sockPath:      sockPath,
+		sockPath:      ctlCleanup,
 		listener:      ln,
 		outCh:         make(chan proto.Frame, 256),
 		doneCh:        make(chan struct{}),
@@ -382,8 +393,10 @@ func (sm *SnapshotManager) RestoreVM(ctx context.Context, width, height int) (*T
 		zygoteReadyCh: make(chan struct{}),
 		execAckCh:     make(chan struct{}, 2),
 		stats: VMStats{
-			Accel:      accelLabel,
-			KernelPath: sm.kernelPath,
+			Accel:      sm.env.AccelLabel,
+			GuestOS:    string(sm.env.Target.OS),
+			GuestArch:  string(sm.env.Target.Arch),
+			KernelPath: sm.env.KernelPath,
 			StatusText: "Restoring CoW MicroVM...",
 		},
 	}
@@ -391,7 +404,7 @@ func (sm *SnapshotManager) RestoreVM(ctx context.Context, width, height int) (*T
 	if err := cmd.Start(); err != nil {
 		close(vm.waitDone)
 		vm.Close()
-		return nil, fmt.Errorf("start restore qemu: %w (%s)", err, stderrBuf.String())
+		return nil, fmt.Errorf("start restore qemu (%s): %w (%s)", sm.env.QEMUBinary, err, stderrBuf.String())
 	}
 
 	go vm.acceptAndServe()
@@ -403,7 +416,7 @@ func (sm *SnapshotManager) RestoreVM(ctx context.Context, width, height int) (*T
 		}
 	}()
 
-	qmp, err := dialQMP(ctx, qmpPath, 5*time.Second)
+	qmp, err := dialQMP(ctx, qmpNet, qmpAddr, 5*time.Second)
 	if err != nil {
 		vm.Close()
 		return nil, fmt.Errorf("dial restore qmp: %w (%s)", err, stderrBuf.String())
@@ -434,11 +447,15 @@ func (sm *SnapshotManager) RestoreVM(ctx context.Context, width, height int) (*T
 		vm.Close()
 		return nil, fmt.Errorf("hotplug fbmem: %w", err)
 	}
-	if err := qmp.Cmd("device_add", map[string]any{
+	devArgs := map[string]any{
 		"driver": "ivshmem-plain",
 		"id":     "iv0",
 		"memdev": "fbmem",
-	}); err != nil {
+	}
+	if hotplugBus != "" {
+		devArgs["bus"] = hotplugBus
+	}
+	if err := qmp.Cmd("device_add", devArgs); err != nil {
 		vm.Close()
 		return nil, fmt.Errorf("hotplug ivshmem: %w", err)
 	}
@@ -459,13 +476,13 @@ type qmpClient struct {
 	br   *bufio.Reader
 }
 
-func dialQMP(ctx context.Context, path string, timeout time.Duration) (*qmpClient, error) {
+func dialQMP(ctx context.Context, network, addr string, timeout time.Duration) (*qmpClient, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		c, err := net.DialTimeout("unix", path, 200*time.Millisecond)
+		c, err := net.DialTimeout(network, addr, 200*time.Millisecond)
 		if err == nil {
 			qc := &qmpClient{conn: c, br: bufio.NewReader(c)}
 			_ = c.SetDeadline(time.Now().Add(timeout))

@@ -1,20 +1,38 @@
+//go:build cgo
+
 package main
 
 /*
-#cgo pkg-config: sdl2 gl
-#cgo LDFLAGS: -lm
-#include <SDL2/SDL.h>
+#cgo linux freebsd openbsd netbsd pkg-config: sdl2 gl
+#cgo linux freebsd openbsd netbsd LDFLAGS: -lm
+#cgo darwin pkg-config: sdl2
+#cgo darwin LDFLAGS: -framework OpenGL -lm
+#cgo windows pkg-config: sdl2
+#cgo windows LDFLAGS: -lopengl32 -lm
+#if defined(__has_include)
+#  if __has_include(<SDL2/SDL.h>)
+#    include <SDL2/SDL.h>
+#  else
+#    include <SDL.h>
+#  endif
+#else
+#  include <SDL2/SDL.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include "gl_compositor.h"
 
 static int sdl_init_video(int preferX11) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
     if (preferX11 && !getenv("SDL_VIDEODRIVER") && getenv("DISPLAY")) {
         if (SDL_InitSubSystem(SDL_INIT_EVENTS) == 0 && SDL_VideoInit("x11") == 0) {
             return 0;
         }
         SDL_Quit();
     }
+#else
+    (void)preferX11;
+#endif
     return SDL_Init(SDL_INIT_VIDEO);
 }
 
@@ -27,7 +45,11 @@ static SDL_Window* sdl_create_gl_window_at(const char* title, int x, int y, int 
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+#if defined(__APPLE__)
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+#else
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_ROBUST_ACCESS_FLAG);
+#endif
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
@@ -188,9 +210,9 @@ type tabDragState struct {
 }
 
 type BrowserApp struct {
-	kernelPath string
+	rtCfg      *RuntimeConfig
 	cache      *BinaryCache
-	snap       *SnapshotManager
+	snaps      *SnapshotPool
 	homeOrigin string
 	gpuName    string
 
@@ -213,7 +235,7 @@ type navRequest struct {
 	histIdx int
 }
 
-func RunSDLBrowser(initialURL, kernelPath string, cache *BinaryCache) error {
+func RunSDLBrowser(initialURL string, rtCfg *RuntimeConfig, cache *BinaryCache) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -227,12 +249,12 @@ func RunSDLBrowser(initialURL, kernelPath string, cache *BinaryCache) error {
 		origin = u.Scheme + "://" + u.Host
 	}
 
-	snap := NewSnapshotManager(kernelPath, cache)
+	snaps := NewSnapshotPool(rtCfg, cache)
 
 	app := &BrowserApp{
-		kernelPath: kernelPath,
+		rtCfg:      rtCfg,
 		cache:      cache,
-		snap:       snap,
+		snaps:      snaps,
 		homeOrigin: origin,
 	}
 
@@ -241,7 +263,7 @@ func RunSDLBrowser(initialURL, kernelPath string, cache *BinaryCache) error {
 	if err != nil {
 		return err
 	}
-	app.appendLog(fmt.Sprintf("[host] Binned (%s) | GPU: %s", C.GoString(C.sdl_video_driver()), app.gpuName))
+	app.appendLog(fmt.Sprintf("[host] Binned (%s/%s, %s) | GPU: %s", runtime.GOOS, rtCfg.HostArch, C.GoString(C.sdl_video_driver()), app.gpuName))
 	app.appendLog("[host] Drag tabs to reorder, tear off into new window, or merge windows!")
 	app.openNewTabInWindow(firstWin, initialURL, true)
 
@@ -515,7 +537,8 @@ func RunSDLBrowser(initialURL, kernelPath string, cache *BinaryCache) error {
 						continue
 					}
 					// Emergency exit shortcut works even while pointer-locked (HIGH-5).
-					if mod&C.KMOD_CTRL != 0 && mod&C.KMOD_SHIFT != 0 && sym == C.SDLK_q {
+					primaryMod := (mod&C.KMOD_CTRL != 0) || (runtime.GOOS == "darwin" && mod&C.KMOD_GUI != 0)
+					if primaryMod && mod&C.KMOD_SHIFT != 0 && sym == C.SDLK_q {
 						flushLockMove()
 						app.releaseWindowInputs(bw, false)
 						running = false
@@ -532,7 +555,7 @@ func RunSDLBrowser(initialURL, kernelPath string, cache *BinaryCache) error {
 					// While pointer-locked in a game (e.g. DOOM where Ctrl=Fire & W=Forward),
 					// forward Ctrl+* straight to the MicroVM instead of triggering Ctrl+W / Ctrl+Q!
 					// Press Esc first to unlock the cursor and re-enable browser shortcuts.
-					if mod&C.KMOD_CTRL != 0 && app.mouseLockWin == nil {
+					if primaryMod && app.mouseLockWin == nil {
 						switch sym {
 						case C.SDLK_q:
 							app.releaseWindowInputs(bw, false)
@@ -1821,7 +1844,7 @@ func (app *BrowserApp) startNavigate(req navRequest) {
 	go func() {
 		defer cancel()
 
-		vm, err := LaunchTabVM(ctx, req.url, app.kernelPath, app.cache, app.snap, bootW, bootH, VMCallbacks{
+		vm, err := LaunchTabVMForRuntime(ctx, req.url, app.rtCfg, app.cache, app.snaps, bootW, bootH, VMCallbacks{
 			OnStatus: func(s string) {
 				app.mu.Lock()
 				if w, t := app.findTabAndWindowLocked(req.tabID); t != nil && t.NavGen == gen {

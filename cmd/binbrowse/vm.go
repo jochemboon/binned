@@ -22,12 +22,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unsafe"
 
 	"binbrowse/pkg/cpio"
 	"binbrowse/pkg/proto"
+	"binbrowse/pkg/target"
 	"binbrowse/pkg/zygote"
 )
 
@@ -35,7 +35,9 @@ type VMStats struct {
 	URL          string
 	Origin       string
 	Title        string
-	Accel        string // "KVM" or "TCG"
+	Accel        string // "KVM", "HVF", "WHPX", "NVMM", or "TCG"
+	GuestOS      string // "linux", "freebsd", "netbsd", "openbsd", "unikernel"
+	GuestArch    string // "x86_64", "aarch64", "riscv64", "ppc64le", "loongarch64"
 	SHA256       string
 	BinaryBytes  int
 	CacheHit     bool
@@ -143,6 +145,11 @@ type TabVM struct {
 	logWindowCount    int
 }
 
+type zygoteCacheEntry struct {
+	path string
+	sha  string
+}
+
 // BinaryCache stores content-addressed ELF binaries on disk by SHA-256 (zero pinned Go heap!),
 // reusing persistent HTTP keep-alive connections with transparent gzip decompression.
 type BinaryCache struct {
@@ -152,8 +159,7 @@ type BinaryCache struct {
 	mu           sync.Mutex
 	saveMu       sync.Mutex
 	urlHash      map[string]string
-	zygotePath   string
-	zygoteSHA    string
+	zygotes      map[target.Arch]zygoteCacheEntry
 }
 
 func NewBinaryCache(dir string) (*BinaryCache, error) {
@@ -190,6 +196,7 @@ func NewBinaryCache(dir string) (*BinaryCache, error) {
 		remoteClient: makeClient(false),
 		localClient:  makeClient(true),
 		urlHash:      make(map[string]string),
+		zygotes:      make(map[target.Arch]zygoteCacheEntry),
 	}
 	// Restore persisted URL -> ETag/SHA-256 index, validating every hash is exact 64 lowercase hex chars.
 	if raw, err := os.ReadFile(filepath.Join(dir, "url-index.json")); err == nil {
@@ -222,28 +229,35 @@ func (bc *BinaryCache) saveIndexLocked() {
 	}()
 }
 
-// ZygoteInitrdPath returns the path to the tiny (~70 KB) pre-packed Zygote MicroVM initramfs,
-// verifying its SHA-256 integrity on disk before use.
+// ZygoteInitrdPath returns the path to the x86_64 Zygote MicroVM initramfs (legacy helper).
 func (bc *BinaryCache) ZygoteInitrdPath() (string, error) {
+	return bc.ZygoteInitrdPathFor(target.ArchX86_64, zygote.ELF)
+}
+
+// ZygoteInitrdPathFor returns the path to the pre-packed Zygote MicroVM initramfs for arch,
+// verifying its SHA-256 integrity on disk before use.
+func (bc *BinaryCache) ZygoteInitrdPathFor(arch target.Arch, zygoteELF []byte) (string, error) {
+	if len(zygoteELF) == 0 {
+		return "", fmt.Errorf("no Zygote ELF available for %s", arch)
+	}
 	bc.mu.Lock()
-	if bc.zygotePath != "" && bc.zygoteSHA != "" {
-		p, want := bc.zygotePath, bc.zygoteSHA
+	if cur, ok := bc.zygotes[arch]; ok && cur.path != "" && cur.sha != "" {
 		bc.mu.Unlock()
-		if _, err := verifyFileSHA256(p, want); err == nil {
-			return p, nil
+		if _, err := verifyFileSHA256(cur.path, cur.sha); err == nil {
+			return cur.path, nil
 		}
 	} else {
 		bc.mu.Unlock()
 	}
 
-	cpioBytes, err := cpio.PackInitramfs(zygote.ELF)
+	cpioBytes, err := cpio.PackInitramfs(zygoteELF)
 	if err != nil {
 		return "", err
 	}
 	cpioSum := sha256.Sum256(cpioBytes)
 	cpioHex := hex.EncodeToString(cpioSum[:])
-	elfSum := sha256.Sum256(zygote.ELF)
-	path := filepath.Join(bc.dir, "zygote-"+hex.EncodeToString(elfSum[:8])+".cpio")
+	elfSum := sha256.Sum256(zygoteELF)
+	path := filepath.Join(bc.dir, fmt.Sprintf("zygote-%s-%s.cpio", arch, hex.EncodeToString(elfSum[:8])))
 
 	if _, err := verifyFileSHA256(path, cpioHex); err != nil {
 		if err := atomicWriteFile(path, cpioBytes, 0o600); err != nil {
@@ -252,13 +266,40 @@ func (bc *BinaryCache) ZygoteInitrdPath() (string, error) {
 	}
 
 	bc.mu.Lock()
-	bc.zygotePath = path
-	bc.zygoteSHA = cpioHex
+	bc.zygotes[arch] = zygoteCacheEntry{path: path, sha: cpioHex}
 	bc.mu.Unlock()
 	return path, nil
 }
 
-// enforceQuota evicts oldest cached .elf files when total cache size exceeds maxDiskCacheBytes.
+// DirectInitrdPath packs a fetched guest ELF directly as /init into an uncompressed newc CPIO initramfs
+// for cold-booting architectures without an embedded Zygote binary (e.g. aarch64, riscv64, ppc64le).
+func (bc *BinaryCache) DirectInitrdPath(elfPath, shaHex string) (string, int64, error) {
+	t0 := time.Now()
+	if !isValidSHA256Hex(shaHex) {
+		return "", 0, errors.New("invalid ELF sha256 for direct initrd")
+	}
+	outPath := filepath.Join(bc.dir, "initrd-"+shaHex+".cpio")
+	if fi, err := os.Lstat(outPath); err == nil && checkPrivateFileOwnership(fi) && fi.Size() > 128 {
+		now := time.Now()
+		_ = os.Chtimes(outPath, now, now)
+		return outPath, time.Since(t0).Milliseconds(), nil
+	}
+	elfBytes, err := os.ReadFile(elfPath)
+	if err != nil {
+		return "", 0, fmt.Errorf("read cached ELF for CPIO packing: %w", err)
+	}
+	cpioBytes, err := cpio.PackInitramfs(elfBytes)
+	if err != nil {
+		return "", 0, fmt.Errorf("pack CPIO initramfs: %w", err)
+	}
+	if err := atomicWriteFile(outPath, cpioBytes, 0o600); err != nil {
+		return "", 0, err
+	}
+	bc.enforceQuota(outPath)
+	return outPath, time.Since(t0).Milliseconds(), nil
+}
+
+// enforceQuota evicts oldest cached .elf and initrd-*.cpio files when total cache size exceeds maxDiskCacheBytes.
 func (bc *BinaryCache) enforceQuota(keepPath string) {
 	entries, err := os.ReadDir(bc.dir)
 	if err != nil {
@@ -272,14 +313,19 @@ func (bc *BinaryCache) enforceQuota(keepPath string) {
 	var files []fileRec
 	var total int64
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".elf") {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		isCacheBlob := strings.HasSuffix(name, ".elf") || (strings.HasPrefix(name, "initrd-") && strings.HasSuffix(name, ".cpio"))
+		if !isCacheBlob {
 			continue
 		}
 		fi, err := e.Info()
 		if err != nil {
 			continue
 		}
-		full := filepath.Join(bc.dir, e.Name())
+		full := filepath.Join(bc.dir, name)
 		files = append(files, fileRec{path: full, size: fi.Size(), modTime: fi.ModTime()})
 		total += fi.Size()
 	}
@@ -318,13 +364,26 @@ func isAllowedELFContentType(ct string) bool {
 	}
 }
 
-// FetchELFPath downloads (or revalidates via ETag) the ELF binary directly to disk cache with
-// strict ELF64 x86_64 header validation, SHA-256 verification, size limits, and final post-redirect URL tracking.
+// FetchELFPath downloads (or revalidates via ETag) an ELF binary for the host's default Linux target.
 func (bc *BinaryCache) FetchELFPath(ctx context.Context, targetURL string) (elfPath, finalURL, shaHex string, binBytes int, cacheHit bool, fetchMs int64, err error) {
+	prefs := []target.Preference{{OS: target.OSLinux, Arch: target.HostArch(), Q: 1.0}}
+	elfPath, finalURL, shaHex, _, binBytes, cacheHit, fetchMs, err = bc.FetchELFPathForTargets(ctx, targetURL, prefs, nil)
+	return elfPath, finalURL, shaHex, binBytes, cacheHit, fetchMs, err
+}
+
+// FetchELFPathForTargets downloads (or revalidates via ETag) an ELF binary negotiated via Accept /
+// X-BinBrowse-Arch / X-BinBrowse-OS directly to disk cache, with strict ELF64 header validation,
+// target allowlist checking, SHA-256 verification, size limits, and post-redirect URL tracking.
+func (bc *BinaryCache) FetchELFPathForTargets(
+	ctx context.Context,
+	targetURL string,
+	prefs []target.Preference,
+	allowed map[target.Target]bool,
+) (elfPath, finalURL, shaHex string, elfTarget target.Target, binBytes int, cacheHit bool, fetchMs int64, err error) {
 	tFetch := time.Now()
 	cleanURL, err := validateNavigationURL(targetURL, "")
 	if err != nil {
-		return "", "", "", 0, false, 0, err
+		return "", "", "", target.Target{}, 0, false, 0, err
 	}
 	parsedTarget, _ := url.Parse(cleanURL)
 	client := bc.remoteClient
@@ -334,12 +393,23 @@ func (bc *BinaryCache) FetchELFPath(ctx context.Context, targetURL string) (elfP
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cleanURL, nil)
 	if err != nil {
-		return "", "", "", 0, false, 0, err
+		return "", "", "", target.Target{}, 0, false, 0, err
 	}
-	req.Header.Set("Accept", "application/x-binbrowse-elf; arch=x86_64")
+	acceptHeader := target.FormatAcceptHeader(prefs)
+	req.Header.Set("Accept", acceptHeader)
+	if archHdr := target.FormatArchHeader(prefs); archHdr != "" {
+		req.Header.Set("X-BinBrowse-Arch", archHdr)
+	}
+	if osHdr := target.FormatOSHeader(prefs); osHdr != "" {
+		req.Header.Set("X-BinBrowse-OS", osHdr)
+	}
 
+	cacheKey := acceptHeader + "|" + cleanURL
 	bc.mu.Lock()
-	knownHash := bc.urlHash[cleanURL]
+	knownHash := bc.urlHash[cacheKey]
+	if knownHash == "" {
+		knownHash = bc.urlHash[cleanURL]
+	}
 	bc.mu.Unlock()
 	if !isValidSHA256Hex(knownHash) {
 		knownHash = ""
@@ -350,7 +420,7 @@ func (bc *BinaryCache) FetchELFPath(ctx context.Context, targetURL string) (elfP
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", "", "", 0, false, 0, fmt.Errorf("fetch %s: %w", cleanURL, err)
+		return "", "", "", target.Target{}, 0, false, 0, fmt.Errorf("fetch %s: %w", cleanURL, err)
 	}
 	defer resp.Body.Close()
 
@@ -362,30 +432,44 @@ func (bc *BinaryCache) FetchELFPath(ctx context.Context, targetURL string) (elfP
 	if resp.StatusCode == http.StatusNotModified && knownHash != "" {
 		elfPath = filepath.Join(bc.dir, knownHash+".elf")
 		if sz, verr := verifyFileSHA256(elfPath, knownHash); verr == nil && sz > 0 && sz <= maxELFBytes {
-			now := time.Now()
-			_ = os.Chtimes(elfPath, now, now)
-			fetchMs = time.Since(tFetch).Milliseconds()
-			return elfPath, finalURL, knownHash, int(sz), true, fetchMs, nil
+			if info, ierr := target.InspectELF64File(elfPath); ierr == nil {
+				if resolved, rerr := target.ResolveELFTarget(info, resp.Header.Get("X-BinBrowse-OS")); rerr == nil {
+					if allowed == nil || allowed[resolved] {
+						now := time.Now()
+						_ = os.Chtimes(elfPath, now, now)
+						fetchMs = time.Since(tFetch).Milliseconds()
+						return elfPath, finalURL, knownHash, resolved, int(sz), true, fetchMs, nil
+					}
+				}
+			}
 		}
-		// Local cache file missing or tampered: drop stale hash and re-fetch unconditionally.
+		// Local cache file missing, tampered, or wrong target: drop stale hash and re-fetch unconditionally.
 		bc.mu.Lock()
+		delete(bc.urlHash, cacheKey)
 		delete(bc.urlHash, cleanURL)
 		bc.mu.Unlock()
 		_ = os.Remove(elfPath)
-		return bc.FetchELFPath(ctx, cleanURL)
+		return bc.FetchELFPathForTargets(ctx, cleanURL, prefs, allowed)
 	}
 
+	if resp.StatusCode == http.StatusNotAcceptable {
+		avail := strings.TrimSpace(resp.Header.Get("X-BinBrowse-Available"))
+		if avail != "" {
+			return "", "", "", target.Target{}, 0, false, time.Since(tFetch).Milliseconds(), fmt.Errorf("HTTP 406 from %s: no compatible ELF for this host (server offers: %s)", finalURL, avail)
+		}
+		return "", "", "", target.Target{}, 0, false, time.Since(tFetch).Milliseconds(), fmt.Errorf("HTTP 406 Not Acceptable from %s", finalURL)
+	}
 	if resp.StatusCode != http.StatusOK {
-		return "", "", "", 0, false, 0, fmt.Errorf("HTTP %d from %s", resp.StatusCode, finalURL)
+		return "", "", "", target.Target{}, 0, false, 0, fmt.Errorf("HTTP %d from %s", resp.StatusCode, finalURL)
 	}
 	if !isAllowedELFContentType(resp.Header.Get("Content-Type")) {
-		return "", "", "", 0, false, 0, fmt.Errorf("unexpected Content-Type %q for ELF binary", resp.Header.Get("Content-Type"))
+		return "", "", "", target.Target{}, 0, false, 0, fmt.Errorf("unexpected Content-Type %q for ELF binary", resp.Header.Get("Content-Type"))
 	}
 
 	// Stream response directly to a private temporary file while hashing (0 MB heap spike even for 47 MB quake3.elf!).
 	tmpFile, err := os.CreateTemp(bc.dir, "dl-*.tmp")
 	if err != nil {
-		return "", "", "", 0, false, 0, err
+		return "", "", "", target.Target{}, 0, false, 0, err
 	}
 	tmpPath := tmpFile.Name()
 	cleanupTmp := true
@@ -401,27 +485,31 @@ func (bc *BinaryCache) FetchELFPath(ctx context.Context, targetURL string) (elfP
 	limited := io.LimitReader(resp.Body, maxELFBytes+1)
 	var hdr [64]byte
 	if _, err := io.ReadFull(limited, hdr[:]); err != nil {
-		return "", "", "", 0, false, time.Since(tFetch).Milliseconds(), fmt.Errorf("short ELF response: %w", err)
+		return "", "", "", target.Target{}, 0, false, time.Since(tFetch).Milliseconds(), fmt.Errorf("short ELF response: %w", err)
 	}
-	if err := validateELF64Header(hdr[:]); err != nil {
-		return "", "", "", 0, false, time.Since(tFetch).Milliseconds(), err
+	elfTarget, err = validateELF64Header(hdr[:], resp.Header.Get("X-BinBrowse-OS"))
+	if err != nil {
+		return "", "", "", target.Target{}, 0, false, time.Since(tFetch).Milliseconds(), err
+	}
+	if allowed != nil && !allowed[elfTarget] {
+		return "", "", "", target.Target{}, 0, false, time.Since(tFetch).Milliseconds(), fmt.Errorf("unsupported/unconfigured ELF target %s on this host", elfTarget)
 	}
 
 	h := sha256.New()
 	_, _ = h.Write(hdr[:])
 	if _, err := tmpFile.Write(hdr[:]); err != nil {
-		return "", "", "", 0, false, 0, err
+		return "", "", "", target.Target{}, 0, false, 0, err
 	}
 	nRest, err := io.Copy(tmpFile, io.TeeReader(limited, h))
 	if err != nil {
-		return "", "", "", 0, false, 0, err
+		return "", "", "", target.Target{}, 0, false, 0, err
 	}
 	totalBytes := int64(len(hdr)) + nRest
 	if totalBytes > maxELFBytes {
-		return "", "", "", 0, false, time.Since(tFetch).Milliseconds(), fmt.Errorf("ELF response exceeds maximum allowed size (%d MiB)", maxELFBytes/(1024*1024))
+		return "", "", "", target.Target{}, 0, false, time.Since(tFetch).Milliseconds(), fmt.Errorf("ELF response exceeds maximum allowed size (%d MiB)", maxELFBytes/(1024*1024))
 	}
 	if err := tmpFile.Close(); err != nil {
-		return "", "", "", 0, false, 0, err
+		return "", "", "", target.Target{}, 0, false, 0, err
 	}
 	fetchMs = time.Since(tFetch).Milliseconds()
 	binBytes = int(totalBytes)
@@ -434,121 +522,155 @@ func (bc *BinaryCache) FetchELFPath(ctx context.Context, targetURL string) (elfP
 		cacheHit = true
 	} else {
 		if err := os.Rename(tmpPath, elfPath); err != nil {
-			return "", "", "", 0, false, fetchMs, err
+			return "", "", "", target.Target{}, 0, false, fetchMs, err
 		}
 		cleanupTmp = false
 	}
 
+	// Refine OS from PT_NOTE if EI_OSABI was 0 and server omitted X-BinBrowse-OS.
+	if resp.Header.Get("X-BinBrowse-OS") == "" {
+		if info, ierr := target.InspectELF64File(elfPath); ierr == nil {
+			elfTarget = info.Target()
+			if allowed != nil && !allowed[elfTarget] {
+				return "", "", "", target.Target{}, 0, false, fetchMs, fmt.Errorf("unsupported/unconfigured ELF target %s on this host", elfTarget)
+			}
+		}
+	}
+
 	bc.mu.Lock()
-	bc.urlHash[cleanURL] = shaHex
+	bc.urlHash[cacheKey] = shaHex
 	if finalURL != cleanURL {
-		bc.urlHash[finalURL] = shaHex
+		bc.urlHash[acceptHeader+"|"+finalURL] = shaHex
 	}
 	bc.saveIndexLocked()
 	bc.mu.Unlock()
 	bc.enforceQuota(elfPath)
-	return elfPath, finalURL, shaHex, binBytes, cacheHit, fetchMs, nil
+	return elfPath, finalURL, shaHex, elfTarget, binBytes, cacheHit, fetchMs, nil
 }
 
 func DetectKernel(override string) (string, error) {
-	if override != "" {
-		if _, err := os.Stat(override); err != nil {
-			return "", err
-		}
-		return override, nil
+	if p, ok := detectKernelForTarget(target.Target{OS: target.OSLinux, Arch: target.HostArch()}, override, defaultCacheDir()); ok {
+		return p, nil
 	}
-	// Prefer currently running kernel release if readable.
-	if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
-		cand := "/boot/vmlinuz-" + strings.TrimSpace(string(b))
-		if f, err := os.Open(cand); err == nil {
-			f.Close()
-			return cand, nil
-		}
-	}
-	matches, _ := filepath.Glob("/boot/vmlinuz-*")
-	sort.Sort(sort.Reverse(sort.StringSlice(matches)))
-	for _, m := range matches {
-		if strings.Contains(m, "rescue") {
-			continue
-		}
-		if f, err := os.Open(m); err == nil {
-			f.Close()
-			return m, nil
-		}
-	}
-	return "", errors.New("no readable /boot/vmlinuz-* found; pass --kernel")
+	return "", errors.New("no readable guest Linux kernel found; pass --kernel or place kernel in kernels/<os>/<arch>/")
 }
 
 func HasKVM() bool {
-	f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
-	if err != nil {
-		return false
-	}
-	f.Close()
-	return true
+	_, _, ok := detectNativeAccel()
+	return ok
 }
 
 var vmCounter atomic.Uint64
 
-// startRawMicroVM spawns a fresh hardened QEMU MicroVM with stripped legacy hardware and sandbox enabled.
-func startRawMicroVM(kernelPath, initrdPath string, width, height int) (*TabVM, error) {
+type directBootMeta struct {
+	URL         string
+	Origin      string
+	SHA256      string
+	BinaryBytes int
+	CacheHit    bool
+	FetchMs     int64
+	PackMs      int64
+	StartTime   time.Time
+	Callbacks   VMCallbacks
+}
+
+// startMicroVMForTarget spawns a hardened QEMU MicroVM for any supported (Guest OS, Guest Arch) target.
+// bootMode is one of: "zygote", "direct-cpio", "unikernel", "bsd-image".
+func startMicroVMForTarget(env *TargetEnv, bootMode, elfOrKernelPath, initrdPath string, width, height int, meta *directBootMeta) (*TabVM, error) {
+	if env == nil || env.QEMUBinary == "" {
+		return nil, errors.New("no QEMU runtime configured for target")
+	}
 	_ = vmCounter.Add(1)
 	shmFile, shmPath, shm, err := createExclusiveSHM()
 	if err != nil {
 		return nil, err
 	}
 
-	ln, sockPath, err := listenPrivateUnix("ctl")
+	ln, ctlChardev, ctlCleanup, err := listenControlEndpoint("ctl")
 	if err != nil {
-		_ = syscall.Munmap(shm)
+		_ = hostMunmapSHM(shm)
 		shmFile.Close()
 		_ = os.Remove(shmPath)
-		return nil, fmt.Errorf("listen unix socket: %w", err)
+		return nil, fmt.Errorf("listen control endpoint: %w", err)
 	}
 
-	useKVM := HasKVM()
-	accel := "TCG"
-	args := []string{
-		"-M", "pc,usb=off,vmport=off,smbus=off,sata=off,hpet=off,i8042=off,graphics=off,fd-bootchk=off",
-		"-m", fmt.Sprintf("%dM", vmRAMMB),
-		"-smp", "2",
-		"-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
-		"-no-user-config",
-		"-nographic",
-		"-nodefaults",
-		"-no-reboot",
-		"-nic", "none",
-		"-kernel", kernelPath,
-		"-initrd", initrdPath,
-		"-append", "quiet loglevel=0 panic=-1 rdinit=/init i8042.nokbd i8042.noaux 8250.nr_uarts=0 no_timer_check tsc=reliable noreplace-smp",
-		"-device", "virtio-serial-pci",
-		"-chardev", fmt.Sprintf("socket,id=ctl,path=%s,server=off", sockPath),
+	args, _ := buildQEMUMachineArgs(env, "", false, false)
+	switch bootMode {
+	case "zygote", "direct-cpio":
+		args = append(args,
+			"-kernel", env.KernelPath,
+			"-initrd", initrdPath,
+			"-append", linuxKernelCmdline(env.Target.Arch),
+		)
+	case "unikernel":
+		args = append(args, "-kernel", elfOrKernelPath)
+	case "bsd-image":
+		if isDiskImagePath(env.KernelPath) {
+			args = append(args, "-drive", fmt.Sprintf("file=%s,if=virtio,readonly=on,snapshot=on", env.KernelPath))
+		} else {
+			args = append(args, "-kernel", env.KernelPath)
+			if initrdPath != "" {
+				args = append(args, "-initrd", initrdPath)
+			}
+		}
+	default:
+		_ = ln.Close()
+		if ctlCleanup != "" {
+			_ = os.Remove(ctlCleanup)
+		}
+		_ = hostMunmapSHM(shm)
+		shmFile.Close()
+		_ = os.Remove(shmPath)
+		return nil, fmt.Errorf("unknown MicroVM boot mode %q", bootMode)
+	}
+
+	args = append(args,
+		"-chardev", ctlChardev,
 		"-device", "virtserialport,chardev=ctl,name=vmbrowser.ctl",
-		"-object", "rng-random,id=rng0,filename=/dev/urandom",
-		"-device", "virtio-rng-pci,rng=rng0",
 		"-object", fmt.Sprintf("memory-backend-file,id=fbmem,share=on,mem-path=%s,size=%d", shmPath, proto.SHMTotalSize),
 		"-device", "ivshmem-plain,memdev=fbmem",
-	}
-	if useKVM {
-		accel = "KVM"
-		args = append(args, "-accel", "kvm", "-cpu", "max,migratable=on")
-	} else {
-		args = append(args, "-accel", "tcg,tb-size=32")
-	}
+	)
 
-	cmd := exec.Command("qemu-system-x86_64", args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd := exec.Command(env.QEMUBinary, args...)
+	setChildPdeathsig(cmd)
 	stderrBuf := newCappedSafeBuffer(maxStderrCapBytes)
 	cmd.Stderr = stderrBuf
 
 	vmCtx, vmCancel := context.WithCancel(context.Background())
+	startTime := time.Now()
+	stats := VMStats{
+		Accel:      env.AccelLabel,
+		GuestOS:    string(env.Target.OS),
+		GuestArch:  string(env.Target.Arch),
+		KernelPath: env.KernelPath,
+		StatusText: fmt.Sprintf("Booting %s MicroVM (%s)...", env.Target, env.AccelLabel),
+	}
+	if bootMode == "unikernel" {
+		stats.KernelPath = elfOrKernelPath
+	}
+	var cb VMCallbacks
+	if meta != nil {
+		if !meta.StartTime.IsZero() {
+			startTime = meta.StartTime
+		}
+		stats.URL = meta.URL
+		stats.Origin = meta.Origin
+		stats.Title = meta.URL
+		stats.SHA256 = meta.SHA256
+		stats.BinaryBytes = meta.BinaryBytes
+		stats.CacheHit = meta.CacheHit
+		stats.FetchMs = meta.FetchMs
+		stats.PackMs = meta.PackMs
+		cb = meta.Callbacks
+	}
+
 	vm := &TabVM{
 		width:         width,
 		height:        height,
 		shm:           shm,
 		shmFile:       shmFile,
 		shmPath:       shmPath,
-		sockPath:      sockPath,
+		sockPath:      ctlCleanup,
 		listener:      ln,
 		outCh:         make(chan proto.Frame, 256),
 		doneCh:        make(chan struct{}),
@@ -557,22 +679,19 @@ func startRawMicroVM(kernelPath, initrdPath string, width, height int) (*TabVM, 
 		ctx:           vmCtx,
 		cancel:        vmCancel,
 		fetchSem:      make(chan struct{}, maxConcurrentFetches),
-		startTime:     time.Now(),
+		startTime:     startTime,
 		gpuMeshes:     make(map[uint32]GPUMeshData),
+		cb:            cb,
 		firstFrameCh:  make(chan struct{}),
 		zygoteReadyCh: make(chan struct{}),
 		execAckCh:     make(chan struct{}, 2),
-		stats: VMStats{
-			Accel:      accel,
-			KernelPath: kernelPath,
-			StatusText: "Booting MicroVM...",
-		},
+		stats:         stats,
 	}
 
 	if err := cmd.Start(); err != nil {
 		close(vm.waitDone)
 		vm.Close()
-		return nil, fmt.Errorf("start qemu: %w (%s)", err, stderrBuf.String())
+		return nil, fmt.Errorf("start qemu (%s): %w (%s)", env.QEMUBinary, err, stderrBuf.String())
 	}
 
 	go vm.acceptAndServe()
@@ -587,13 +706,36 @@ func startRawMicroVM(kernelPath, initrdPath string, width, height int) (*TabVM, 
 	return vm, nil
 }
 
-// LaunchTabVM fetches the ELF binary (streaming directly to disk cache) and restores a
-// fresh Copy-on-Write MicroVM snapshot in parallel (~55ms, zero idle standby VMs!), then
-// streams the ELF from disk into ivshmem for in-place PID 1 execve.
+// LaunchTabVM is a backward-compatible wrapper around LaunchTabVMForRuntime for single-kernel callers.
 func LaunchTabVM(ctx context.Context, targetURL, kernelPath string, cache *BinaryCache, snap *SnapshotManager, width, height int, cb VMCallbacks) (*TabVM, error) {
+	rtCfg := NewSingleTargetRuntime(kernelPath, target.Target{OS: target.OSLinux, Arch: target.HostArch()})
+	pool := NewSnapshotPool(rtCfg, cache)
+	if snap != nil && snap.env != nil {
+		pool.mu.Lock()
+		pool.mgrs[snap.env.Target] = snap
+		pool.mu.Unlock()
+	}
+	return LaunchTabVMForRuntime(ctx, targetURL, rtCfg, cache, pool, width, height, cb)
+}
+
+// LaunchTabVMForRuntime negotiates the best ELF binary for this host, speculatively restores a
+// Copy-on-Write MicroVM snapshot in parallel when available, and boots any supported guest OS/arch
+// (Linux Zygote CoW, Linux direct CPIO cold-boot, Unikernel direct -kernel, or BSD guest image).
+func LaunchTabVMForRuntime(
+	ctx context.Context,
+	targetURL string,
+	rtCfg *RuntimeConfig,
+	cache *BinaryCache,
+	snaps *SnapshotPool,
+	width, height int,
+	cb VMCallbacks,
+) (*TabVM, error) {
 	cleanURL, err := validateNavigationURL(targetURL, "")
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL %q: %w", targetURL, err)
+	}
+	if rtCfg == nil || len(rtCfg.Ordered) == 0 {
+		return nil, errors.New("no executable QEMU/kernel targets configured on this host")
 	}
 	navStart := time.Now()
 
@@ -602,65 +744,59 @@ func LaunchTabVM(ctx context.Context, targetURL, kernelPath string, cache *Binar
 	}
 
 	type fetchRes struct {
-		elfPath  string
-		finalURL string
-		sha      string
-		binBytes int
-		cacheHit bool
-		fetchMs  int64
-		err      error
+		elfPath   string
+		finalURL  string
+		sha       string
+		elfTarget target.Target
+		binBytes  int
+		cacheHit  bool
+		fetchMs   int64
+		err       error
 	}
 	fetchCh := make(chan fetchRes, 1)
 	go func() {
-		p, fin, sha, n, hit, ms, e := cache.FetchELFPath(ctx, cleanURL)
-		fetchCh <- fetchRes{elfPath: p, finalURL: fin, sha: sha, binBytes: n, cacheHit: hit, fetchMs: ms, err: e}
+		p, fin, sha, tgt, n, hit, ms, e := cache.FetchELFPathForTargets(ctx, cleanURL, rtCfg.Preferences, rtCfg.AllowedTargets())
+		fetchCh <- fetchRes{elfPath: p, finalURL: fin, sha: sha, elfTarget: tgt, binBytes: n, cacheHit: hit, fetchMs: ms, err: e}
 	}()
 
-	// Restore a brand-new CoW MicroVM from snapshot in parallel with the HTTP fetch (0 idle VMs!).
+	// Speculatively restore a CoW MicroVM snapshot for the top preferred target in parallel with HTTP fetch.
 	var (
-		vm      *TabVM
-		snapHit bool
-		acqErr  error
+		specVM     *TabVM
+		specTarget target.Target
+		specHit    bool
 	)
-	if snap != nil {
-		vm, acqErr = snap.RestoreVM(ctx, width, height)
-		if acqErr == nil {
-			snapHit = true
-		} else if ctx.Err() == nil {
-			log.Printf("[snapshot] restore failed (%v), falling back to cold Zygote boot", acqErr)
-		}
-	}
-	if vm == nil && ctx.Err() == nil {
-		initrdPath, err := cache.ZygoteInitrdPath()
-		if err != nil {
-			acqErr = err
-		} else {
-			vm, acqErr = startRawMicroVM(kernelPath, initrdPath, width, height)
-			if acqErr == nil {
-				select {
-				case <-vm.zygoteReadyCh:
-				case <-ctx.Done():
-					vm.Close()
-					acqErr = ctx.Err()
-				case <-time.After(30 * time.Second):
-					vm.Close()
-					acqErr = errors.New("timed out waiting for Zygote MicroVM")
-				}
+	if pref := rtCfg.PreferredTarget(); pref != nil && snaps != nil {
+		if mgr := snaps.ForTarget(pref.Target); mgr != nil {
+			if restored, rerr := mgr.RestoreVM(ctx, width, height); rerr == nil {
+				specVM = restored
+				specTarget = pref.Target
+				specHit = true
+			} else if ctx.Err() == nil {
+				log.Printf("[snapshot] restore (%s) failed (%v), falling back to cold boot", pref.Target, rerr)
 			}
 		}
 	}
 
 	fr := <-fetchCh
-	if acqErr != nil {
-		return nil, acqErr
-	}
 	if fr.err != nil {
-		vm.Close()
+		if specVM != nil {
+			specVM.Close()
+		}
 		return nil, fr.err
 	}
 	if err := ctx.Err(); err != nil {
-		vm.Close()
+		if specVM != nil {
+			specVM.Close()
+		}
 		return nil, err
+	}
+
+	env, ok := rtCfg.TargetEnvFor(fr.elfTarget)
+	if !ok {
+		if specVM != nil {
+			specVM.Close()
+		}
+		return nil, fmt.Errorf("no QEMU/kernel runtime configured for %s ELF", fr.elfTarget)
 	}
 
 	// Bind URL and Origin strictly to the final post-redirect URL (HIGH-4).
@@ -670,10 +806,135 @@ func LaunchTabVM(ctx context.Context, targetURL, kernelPath string, cache *Binar
 	}
 	parsedFinal, err := url.Parse(effectiveURL)
 	if err != nil || parsedFinal.Scheme == "" || parsedFinal.Host == "" {
-		vm.Close()
+		if specVM != nil {
+			specVM.Close()
+		}
 		return nil, fmt.Errorf("invalid final URL %q", effectiveURL)
 	}
 	origin := strings.ToLower(parsedFinal.Scheme) + "://" + parsedFinal.Host
+
+	bootMeta := &directBootMeta{
+		URL:         effectiveURL,
+		Origin:      origin,
+		SHA256:      fr.sha,
+		BinaryBytes: fr.binBytes,
+		CacheHit:    fr.cacheHit,
+		FetchMs:     fr.fetchMs,
+		StartTime:   navStart,
+		Callbacks:   cb,
+	}
+
+	var (
+		vm           *TabVM
+		snapHit      bool
+		needExecFeed bool
+	)
+
+	// Case 1: Speculative CoW snapshot matches the fetched ELF target!
+	if specVM != nil && specTarget == fr.elfTarget {
+		vm = specVM
+		snapHit = specHit
+		needExecFeed = true
+		specVM = nil
+	} else if specVM != nil {
+		// Server returned a different (OS, Arch) than our speculative snapshot: discard speculative VM cleanly.
+		specVM.Close()
+		specVM = nil
+	}
+
+	// Case 2: No speculative VM matched; boot the exact runtime for fr.elfTarget.
+	if vm == nil {
+		switch env.Target.OS {
+		case target.OSUnikernel:
+			if cb.OnStatus != nil {
+				cb.OnStatus(fmt.Sprintf("Booting %s unikernel (%s)...", env.Target, env.AccelLabel))
+			}
+			vm, err = startMicroVMForTarget(env, "unikernel", fr.elfPath, "", width, height, bootMeta)
+			if err != nil {
+				return nil, err
+			}
+			return vm, nil
+
+		case target.OSLinux:
+			// Try per-target CoW snapshot first if Zygote exists for this arch.
+			if snaps != nil {
+				if mgr := snaps.ForTarget(env.Target); mgr != nil {
+					if restored, rerr := mgr.RestoreVM(ctx, width, height); rerr == nil {
+						vm = restored
+						snapHit = true
+						needExecFeed = true
+					}
+				}
+			}
+			// Cold Zygote boot if Zygote exists for this arch.
+			if vm == nil && len(env.ZygoteELF) > 0 {
+				if initrdPath, ierr := cache.ZygoteInitrdPathFor(env.Target.Arch, env.ZygoteELF); ierr == nil {
+					vm, err = startMicroVMForTarget(env, "zygote", env.KernelPath, initrdPath, width, height, bootMeta)
+					if err == nil {
+						select {
+						case <-vm.zygoteReadyCh:
+							needExecFeed = true
+						case <-ctx.Done():
+							vm.Close()
+							return nil, ctx.Err()
+						case <-time.After(30 * time.Second):
+							vm.Close()
+							return nil, fmt.Errorf("timed out waiting for %s Zygote MicroVM", env.Target)
+						}
+					}
+				}
+			}
+			// Direct CPIO cold-boot fallback: pack the fetched ELF directly as /init (works on ALL Linux arches!).
+			if vm == nil {
+				initrdPath, packMs, perr := cache.DirectInitrdPath(fr.elfPath, fr.sha)
+				if perr != nil {
+					return nil, perr
+				}
+				bootMeta.PackMs = packMs
+				if cb.OnStatus != nil {
+					cb.OnStatus(fmt.Sprintf("Cold-booting %s MicroVM (%s)...", env.Target, env.AccelLabel))
+				}
+				vm, err = startMicroVMForTarget(env, "direct-cpio", env.KernelPath, initrdPath, width, height, bootMeta)
+				if err != nil {
+					return nil, err
+				}
+				return vm, nil
+			}
+
+		default:
+			// FreeBSD / NetBSD / OpenBSD guest image or kernel.
+			var initrdPath string
+			if !isDiskImagePath(env.KernelPath) {
+				var packMs int64
+				initrdPath, packMs, err = cache.DirectInitrdPath(fr.elfPath, fr.sha)
+				if err != nil {
+					return nil, err
+				}
+				bootMeta.PackMs = packMs
+			}
+			if cb.OnStatus != nil {
+				cb.OnStatus(fmt.Sprintf("Booting %s MicroVM (%s)...", env.Target, env.AccelLabel))
+			}
+			vm, err = startMicroVMForTarget(env, "bsd-image", env.KernelPath, initrdPath, width, height, bootMeta)
+			if err != nil {
+				return nil, err
+			}
+			if !isDiskImagePath(env.KernelPath) {
+				return vm, nil
+			}
+			// Disk-image BSD guest: wait for Zygote-style MsgZygoteReady before streaming ELF into ivshmem.
+			select {
+			case <-vm.zygoteReadyCh:
+				needExecFeed = true
+			case <-ctx.Done():
+				vm.Close()
+				return nil, ctx.Err()
+			case <-time.After(30 * time.Second):
+				vm.Close()
+				return nil, fmt.Errorf("timed out waiting for %s guest loader ready", env.Target)
+			}
+		}
+	}
 
 	vm.mu.Lock()
 	vm.width = width
@@ -683,6 +944,8 @@ func LaunchTabVM(ctx context.Context, targetURL, kernelPath string, cache *Binar
 	vm.stats.URL = effectiveURL
 	vm.stats.Origin = origin
 	vm.stats.Title = effectiveURL
+	vm.stats.GuestOS = string(env.Target.OS)
+	vm.stats.GuestArch = string(env.Target.Arch)
 	vm.stats.SHA256 = fr.sha
 	vm.stats.BinaryBytes = fr.binBytes
 	vm.stats.CacheHit = fr.cacheHit
@@ -690,9 +953,9 @@ func LaunchTabVM(ctx context.Context, targetURL, kernelPath string, cache *Binar
 	vm.stats.FetchMs = fr.fetchMs
 	vm.stats.PackMs = 0
 	if snapHit {
-		vm.stats.StatusText = fmt.Sprintf("Restored CoW MicroVM (sha256:%s...)...", fr.sha[:12])
+		vm.stats.StatusText = fmt.Sprintf("Restored %s CoW MicroVM (sha256:%s...)...", env.Target, fr.sha[:12])
 	} else {
-		vm.stats.StatusText = fmt.Sprintf("Starting app in MicroVM (sha256:%s...)...", fr.sha[:12])
+		vm.stats.StatusText = fmt.Sprintf("Starting %s app in MicroVM (sha256:%s...)...", env.Target, fr.sha[:12])
 	}
 	atomic.StoreUint32((*uint32)(unsafe.Pointer(&vm.shm[proto.SHMHostBusyOff])), proto.SHMNoBusySlot)
 	atomic.StoreUint64((*uint64)(unsafe.Pointer(&vm.shm[proto.SHMGLConsumedSeqOff])), 0)
@@ -700,6 +963,10 @@ func LaunchTabVM(ctx context.Context, targetURL, kernelPath string, cache *Binar
 
 	if cb.OnStatus != nil {
 		cb.OnStatus(vm.stats.StatusText)
+	}
+
+	if !needExecFeed {
+		return vm, nil
 	}
 
 	// Stream the ELF straight from disk cache into zero-copy ivshmem (0 MB Go heap allocation!).
@@ -846,13 +1113,9 @@ func (vm *TabVM) handleGuestFrame(f proto.Frame) {
 			cleanKernel := sanitizeGuestString(ready.Kernel, 128)
 			bootMs := time.Since(vm.startTime).Milliseconds()
 			vm.mu.Lock()
-			// Reclaim /dev/shm pages used for ELF transfer immediately before the app starts rendering!
+			// Reclaim shared memory pages used for ELF transfer immediately before the app starts rendering!
 			if vm.execStreamBytes > 0 && vm.shmFile != nil {
-				const (
-					fallocKeepSize  = 0x01
-					fallocPunchHole = 0x02
-				)
-				_ = syscall.Fallocate(int(vm.shmFile.Fd()), fallocKeepSize|fallocPunchHole, proto.SHMExecOffset, int64(vm.execStreamBytes))
+				punchSHMHole(vm.shmFile, proto.SHMExecOffset, int64(vm.execStreamBytes))
 				vm.execStreamBytes = 0
 			}
 			vm.stats.GuestPID = ready.PID
@@ -1558,7 +1821,7 @@ func (vm *TabVM) Close() {
 
 	vm.mu.Lock()
 	if vm.shm != nil {
-		_ = syscall.Munmap(vm.shm)
+		_ = hostMunmapSHM(vm.shm)
 		vm.shm = nil
 	}
 	if vm.shmFile != nil {

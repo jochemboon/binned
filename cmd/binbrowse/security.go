@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,6 +24,7 @@ import (
 	"unsafe"
 
 	"binbrowse/pkg/proto"
+	"binbrowse/pkg/target"
 )
 
 const (
@@ -59,8 +59,8 @@ func defaultCacheDir() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("binned-cache-%d", os.Getuid()))
 }
 
-// ensurePrivateDir creates dir with 0700 and verifies it is not a symlink, is owned by the current UID,
-// and has no group/world permission bits set.
+// ensurePrivateDir creates dir with 0700 and verifies it is not a symlink, is owned by the current user,
+// and has no group/world permission bits set on Unix.
 func ensurePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -75,38 +75,19 @@ func ensurePrivateDir(dir string) error {
 	if !fi.IsDir() {
 		return fmt.Errorf("security: %s is not a directory", dir)
 	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return fmt.Errorf("security: unable to inspect ownership of %s", dir)
-	}
-	if int(st.Uid) != os.Getuid() {
-		return fmt.Errorf("security: directory %s owned by uid %d, expected %d", dir, st.Uid, os.Getuid())
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return fmt.Errorf("security: chmod 0700 %s: %w", dir, err)
-		}
-	}
-	return nil
+	return checkPrivateDirOwnership(fi, dir)
 }
 
-// getRuntimeDir returns a per-process private 0700 directory for Unix control and QMP sockets.
+// getRuntimeDir returns a per-process private 0700 directory for control sockets, QMP, and SHM fallback.
 func getRuntimeDir() (string, error) {
 	runtimeDirMu.Lock()
 	defer runtimeDirMu.Unlock()
 	if runtimeDirPath != "" {
-		if fi, err := os.Lstat(runtimeDirPath); err == nil && fi.IsDir() && fi.Mode().Perm()&0o077 == 0 {
+		if fi, err := os.Lstat(runtimeDirPath); err == nil && fi.IsDir() && checkPrivateDirOwnership(fi, runtimeDirPath) == nil {
 			return runtimeDirPath, nil
 		}
 	}
-	base := ""
-	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
-		if fi, err := os.Lstat(xdg); err == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
-			if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) == os.Getuid() {
-				base = xdg
-			}
-		}
-	}
+	base := privateRuntimeBaseDir()
 	dir, err := os.MkdirTemp(base, "binned-run-*")
 	if err != nil {
 		return "", err
@@ -138,53 +119,21 @@ func randomHex(nBytes int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// listenPrivateUnix binds a Unix socket with a random name inside the private 0700 runtime directory
-// and sets explicit 0600 permissions on the socket inode.
-func listenPrivateUnix(prefix string) (net.Listener, string, error) {
-	dir, err := getRuntimeDir()
-	if err != nil {
-		return nil, "", fmt.Errorf("runtime dir: %w", err)
-	}
-	rnd, err := randomHex(12)
-	if err != nil {
-		return nil, "", err
-	}
-	sockPath := filepath.Join(dir, fmt.Sprintf("%s-%s.sock", prefix, rnd))
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		return nil, "", err
-	}
-	if err := os.Chmod(sockPath, 0o600); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(sockPath)
-		return nil, "", err
-	}
-	return ln, sockPath, nil
-}
-
-// allocatePrivateSocketPath returns a fresh random path inside the private 0700 runtime directory
-// (used for QEMU QMP sockets where QEMU itself calls bind()).
-func allocatePrivateSocketPath(prefix string) (string, error) {
-	dir, err := getRuntimeDir()
-	if err != nil {
-		return "", fmt.Errorf("runtime dir: %w", err)
-	}
-	rnd, err := randomHex(12)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, fmt.Sprintf("%s-%s.sock", prefix, rnd)), nil
-}
-
 // createExclusiveSHM creates an O_EXCL 0600 shared-memory backing file with a cryptographic random name
-// in /dev/shm (falling back to the private runtime dir), truncates it, and mmaps it.
+// in /dev/shm on Linux (falling back to the private runtime dir on all platforms), truncates it, and mmaps it.
 func createExclusiveSHM() (*os.File, string, []byte, error) {
 	rnd, err := randomHex(16)
 	if err != nil {
 		return nil, "", nil, err
 	}
-	shmPath := filepath.Join("/dev/shm", fmt.Sprintf("binned-%s.shm", rnd))
-	shmFile, err := os.OpenFile(shmPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	var shmPath string
+	var shmFile *os.File
+	if pref := preferredSHMDir(); pref != "" {
+		shmPath = filepath.Join(pref, fmt.Sprintf("binned-%s.shm", rnd))
+		shmFile, err = os.OpenFile(shmPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	} else {
+		err = os.ErrNotExist
+	}
 	if err != nil {
 		rdir, derr := getRuntimeDir()
 		if derr != nil {
@@ -201,7 +150,7 @@ func createExclusiveSHM() (*os.File, string, []byte, error) {
 		_ = os.Remove(shmPath)
 		return nil, "", nil, err
 	}
-	shm, err := syscall.Mmap(int(shmFile.Fd()), 0, proto.SHMTotalSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	shm, err := hostMmapSHM(shmFile, proto.SHMTotalSize)
 	if err != nil {
 		shmFile.Close()
 		_ = os.Remove(shmPath)
@@ -286,29 +235,14 @@ func atomicWriteFile(dst string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-// validateELF64Header verifies the 64-byte ELF header is a little-endian 64-bit x86_64 executable or PIE.
-func validateELF64Header(hdr []byte) error {
-	if len(hdr) < 64 {
-		return errors.New("truncated ELF64 header")
+// validateELF64Header verifies the 64-byte ELF header is a supported little-endian 64-bit ELF executable or PIE
+// and reconciles its target (OS, Arch) with any declared X-BinBrowse-OS header.
+func validateELF64Header(hdr []byte, declaredOS string) (target.Target, error) {
+	info, err := target.InspectELF64Header(hdr)
+	if err != nil {
+		return target.Target{}, err
 	}
-	if !bytes.Equal(hdr[0:4], []byte{0x7f, 'E', 'L', 'F'}) {
-		return errors.New("server response is not a valid ELF binary")
-	}
-	if hdr[4] != 2 { // ELFCLASS64
-		return errors.New("unsupported ELF class (expected 64-bit ELF64)")
-	}
-	if hdr[5] != 1 { // ELFDATA2LSB
-		return errors.New("unsupported ELF endianness (expected little-endian)")
-	}
-	eType := binary.LittleEndian.Uint16(hdr[16:18])
-	if eType != 2 && eType != 3 { // ET_EXEC or ET_DYN
-		return fmt.Errorf("unsupported ELF type %d (expected executable)", eType)
-	}
-	eMachine := binary.LittleEndian.Uint16(hdr[18:20])
-	if eMachine != 62 { // EM_X86_64
-		return fmt.Errorf("unsupported ELF architecture %d (expected x86_64)", eMachine)
-	}
-	return nil
+	return target.ResolveELFTarget(info, declaredOS)
 }
 
 // --- SSRF / Same-Origin / IP Policy (CRIT-1, HIGH-4) ---

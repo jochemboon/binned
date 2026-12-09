@@ -15,11 +15,16 @@ import (
 
 	"binbrowse/pkg/gfx"
 	"binbrowse/pkg/proto"
+	"binbrowse/pkg/target"
 )
 
 func main() {
 	initialURL := flag.String("url", "http://127.0.0.1:8080/", "Initial ELF app URL to load")
-	kernelOverride := flag.String("kernel", "", "Path to guest Linux bzImage/vmlinuz (auto-detected if empty)")
+	kernelOverride := flag.String("kernel", "", "Path to guest kernel (auto-detected if empty; also accepts target=/path)")
+	kernelsSpec := flag.String("kernels", "", "Comma-separated target=path guest kernel/image overrides (e.g. linux/aarch64=/path/Image,freebsd/x86_64=/path/freebsd.img)")
+	archFlag := flag.String("arch", "auto", "Preferred/forced guest CPU architecture (auto, x86_64, aarch64, riscv64, ppc64le, loongarch64)")
+	guestOSFlag := flag.String("guest-os", "auto", "Preferred/forced guest OS (auto, linux, freebsd, netbsd, openbsd, unikernel)")
+	listTargets := flag.Bool("list-targets", false, "Print detected host platform, QEMU emulators, kernels, and negotiated ELF targets, then exit")
 	cacheDir := flag.String("cache", defaultCacheDir(), "Content-addressed ELF/initramfs cache directory")
 	headlessTest := flag.Bool("headless-test", false, "Run automated end-to-end MicroVM verification & save PNG screenshots")
 	headlessVoidworks := flag.Bool("headless-voidworks", false, "Run automated Voidworks MicroVM verification & save PNG screenshots")
@@ -39,23 +44,52 @@ func main() {
 		*initialURL = flag.Arg(0)
 	}
 
-	kernelPath, err := DetectKernel(*kernelOverride)
+	rtCfg, err := DiscoverRuntime(*kernelOverride, *kernelsSpec, *archFlag, *guestOSFlag, *cacheDir)
 	if err != nil {
-		log.Fatalf("[binbrowse] kernel detection failed: %v", err)
+		log.Fatalf("[binbrowse] runtime discovery failed: %v", err)
 	}
+
+	if *listTargets {
+		fmt.Printf("Host:         %s/%s (native accel: %s)\n", rtCfg.HostOS, rtCfg.HostArch, rtCfg.NativeAccel)
+		fmt.Printf("Accept:       %s\n", target.FormatAcceptHeader(rtCfg.Preferences))
+		if len(rtCfg.Ordered) == 0 {
+			fmt.Println("Targets:      none (install qemu-system-* and provide --kernel or kernels/<os>/<arch>/)")
+			return
+		}
+		fmt.Println("Targets:")
+		for _, env := range rtCfg.Ordered {
+			mode := "direct-cpio"
+			if env.Target.OS == target.OSUnikernel {
+				mode = "direct-kernel"
+			} else if len(env.ZygoteELF) > 0 {
+				mode = "zygote-cow"
+			} else if env.Target.OS != target.OSLinux {
+				mode = "os-image"
+			}
+			kinfo := env.KernelPath
+			if kinfo == "" {
+				kinfo = "(self-booting ELF)"
+			}
+			fmt.Printf("  - %-22s qemu=%-28s accel=%-4s boot=%-13s q=%.2g kernel=%s\n",
+				env.Target, filepath.Base(env.QEMUBinary), env.AccelLabel, mode, env.PriorityQ, kinfo)
+		}
+		return
+	}
+
+	if len(rtCfg.Ordered) == 0 {
+		log.Fatalf("[binbrowse] no executable QEMU targets found for host %s/%s; install qemu-system-* and pass --kernel or --kernels", rtCfg.HostOS, rtCfg.HostArch)
+	}
+
 	cache, err := NewBinaryCache(*cacheDir)
 	if err != nil {
 		log.Fatalf("[binbrowse] cache init failed: %v", err)
 	}
 
-	accel := "TCG (no /dev/kvm)"
-	if HasKVM() {
-		accel = "KVM hardware virtualization"
-	}
-	log.Printf("[binbrowse] kernel=%s accel=%s cache=%s", kernelPath, accel, *cacheDir)
+	log.Printf("[binbrowse] host=%s/%s accel=%s targets=[%s] cache=%s",
+		rtCfg.HostOS, rtCfg.HostArch, rtCfg.NativeAccel, rtCfg.SummaryString(), *cacheDir)
 
 	if *headlessVoidworks {
-		if err := runHeadlessVoidworks(*initialURL, kernelPath, cache, *shotDir); err != nil {
+		if err := runHeadlessVoidworks(*initialURL, rtCfg, cache, *shotDir); err != nil {
 			log.Fatalf("[headless-voidworks] FAILED: %v", err)
 		}
 		log.Printf("[headless-voidworks] ALL CHECKS PASSED!")
@@ -63,27 +97,27 @@ func main() {
 	}
 
 	if *headlessTest {
-		if err := runHeadlessE2E(*initialURL, kernelPath, cache, *shotDir); err != nil {
+		if err := runHeadlessE2E(*initialURL, rtCfg, cache, *shotDir); err != nil {
 			log.Fatalf("[headless-test] FAILED: %v", err)
 		}
 		log.Printf("[headless-test] ALL CHECKS PASSED!")
 		return
 	}
 
-	if err := RunSDLBrowser(*initialURL, kernelPath, cache); err != nil {
+	if err := RunSDLBrowser(*initialURL, rtCfg, cache); err != nil {
 		log.Fatalf("[binbrowse] SDL browser error: %v", err)
 	}
 }
 
-func runHeadlessE2E(baseURL, kernelPath string, cache *BinaryCache, shotDir string) error {
+func runHeadlessE2E(baseURL string, rtCfg *RuntimeConfig, cache *BinaryCache, shotDir string) error {
 	ctx := context.Background()
-	snap := NewSnapshotManager(kernelPath, cache)
+	snaps := NewSnapshotPool(rtCfg, cache)
 
 	log.Printf("=== [1/6] Booting Home MicroVM (%s) ===", baseURL)
 	navTargetCh := make(chan string, 2)
 	fetchDoneCh := make(chan string, 2)
 
-	vm1, err := LaunchTabVM(ctx, baseURL, kernelPath, cache, snap, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{
+	vm1, err := LaunchTabVMForRuntime(ctx, baseURL, rtCfg, cache, snaps, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{
 		OnNavigate: func(u string) {
 			select {
 			case navTargetCh <- u:
@@ -163,7 +197,7 @@ func runHeadlessE2E(baseURL, kernelPath string, cache *BinaryCache, shotDir stri
 	vm1.Close()
 
 	log.Printf("=== [2/6] Booting Todo MicroVM (%s) ===", todoURL)
-	vm2, err := LaunchTabVM(ctx, todoURL, kernelPath, cache, snap, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{})
+	vm2, err := LaunchTabVMForRuntime(ctx, todoURL, rtCfg, cache, snaps, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{})
 	if err != nil {
 		return fmt.Errorf("launch todo vm: %w", err)
 	}
@@ -191,7 +225,7 @@ func runHeadlessE2E(baseURL, kernelPath string, cache *BinaryCache, shotDir stri
 
 	threeDURL := st2.Origin + "/3d"
 	log.Printf("=== [3/6] Booting 3D Engine MicroVM (%s) ===", threeDURL)
-	vm3, err := LaunchTabVM(ctx, threeDURL, kernelPath, cache, snap, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{})
+	vm3, err := LaunchTabVMForRuntime(ctx, threeDURL, rtCfg, cache, snaps, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{})
 	if err != nil {
 		return fmt.Errorf("launch 3d vm: %w", err)
 	}
@@ -218,7 +252,7 @@ func runHeadlessE2E(baseURL, kernelPath string, cache *BinaryCache, shotDir stri
 
 	classicURL := st2.Origin + "/classic"
 	log.Printf("=== [4/6] Booting Minecraft Classic 0.30 MicroVM (%s) ===", classicURL)
-	vm4, err := LaunchTabVM(ctx, classicURL, kernelPath, cache, snap, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{})
+	vm4, err := LaunchTabVMForRuntime(ctx, classicURL, rtCfg, cache, snaps, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{})
 	if err != nil {
 		return fmt.Errorf("launch classic vm: %w", err)
 	}
@@ -245,7 +279,7 @@ func runHeadlessE2E(baseURL, kernelPath string, cache *BinaryCache, shotDir stri
 
 	doomURL := st2.Origin + "/doom"
 	log.Printf("=== [5/6] Booting DOOM (1993) MicroVM (%s) ===", doomURL)
-	vm5, err := LaunchTabVM(ctx, doomURL, kernelPath, cache, snap, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{})
+	vm5, err := LaunchTabVMForRuntime(ctx, doomURL, rtCfg, cache, snaps, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{})
 	if err != nil {
 		return fmt.Errorf("launch doom vm: %w", err)
 	}
@@ -277,7 +311,7 @@ func runHeadlessE2E(baseURL, kernelPath string, cache *BinaryCache, shotDir stri
 
 	q3URL := st2.Origin + "/quake3"
 	log.Printf("=== [6/6] Booting Quake III Arena (ioquake3) MicroVM (%s) ===", q3URL)
-	vm6, err := LaunchTabVM(ctx, q3URL, kernelPath, cache, snap, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{})
+	vm6, err := LaunchTabVMForRuntime(ctx, q3URL, rtCfg, cache, snaps, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{})
 	if err != nil {
 		return fmt.Errorf("launch quake3 vm: %w", err)
 	}
@@ -304,18 +338,18 @@ func runHeadlessE2E(baseURL, kernelPath string, cache *BinaryCache, shotDir stri
 
 	vwURL := st2.Origin + "/voidworks"
 	log.Printf("=== [7/7] Booting Voidworks (SpaceRPG) MicroVM (%s) ===", vwURL)
-	if err := runHeadlessVoidworks(vwURL, kernelPath, cache, shotDir); err != nil {
+	if err := runHeadlessVoidworks(vwURL, rtCfg, cache, shotDir); err != nil {
 		return err
 	}
 
 	return nil
 }
 
-func runHeadlessVoidworks(vwURL, kernelPath string, cache *BinaryCache, shotDir string) error {
+func runHeadlessVoidworks(vwURL string, rtCfg *RuntimeConfig, cache *BinaryCache, shotDir string) error {
 	ctx := context.Background()
-	snap := NewSnapshotManager(kernelPath, cache)
+	snaps := NewSnapshotPool(rtCfg, cache)
 
-	vm, err := LaunchTabVM(ctx, vwURL, kernelPath, cache, snap, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{})
+	vm, err := LaunchTabVMForRuntime(ctx, vwURL, rtCfg, cache, snaps, proto.DefaultWidth, proto.DefaultHeight, VMCallbacks{})
 	if err != nil {
 		return fmt.Errorf("launch voidworks vm: %w", err)
 	}
