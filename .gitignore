@@ -1,0 +1,10 @@
+# Build outputs & runtime artifacts
+/dist/
+/third_party/
+*.tmp
+*.shm
+*.sock
+*.ram
+*.vmstate
+*.cpio
+/coverage.out
